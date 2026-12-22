@@ -82,6 +82,18 @@ Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—
 
 > 💡 For practical 6 GB tips (12-step sharpness, face pixel sizing, multi-crop `refmod`, SeedVR2 face-preserving compositing, FL2VA first-frame anchoring & audio gain, PowerShell/Windows gotchas), see **[docs/RTX20XX_FIELD_GUIDE_ZH.md](docs/RTX20XX_FIELD_GUIDE_ZH.md)**.
 
+### Real-World Output Showcase (Rendered Locally on RTX 2060 6GB)
+
+| Documentary Realism (`2048×1152`) | Street Action (`2048×1152`) | Cityscape (`2048×1152`) |
+| :---: | :---: | :---: |
+| ![Documentary](docs/assets/showcase/01_documentary_workers_2k.jpg) | ![Motorcycle](docs/assets/showcase/02_street_motorcycle_2k.jpg) | ![Nanjing](docs/assets/showcase/03_cityscape_nanjing_2k.jpg) |
+
+| Photorealistic Portrait (`--steps 12`) | Same Subject in 2D Anime Style | Natural Window Portrait (`--steps 12`) |
+| :---: | :---: | :---: |
+| ![Realistic Portrait](docs/assets/showcase/05_portrait_realistic_12step.jpg) | ![Anime Style](docs/assets/showcase/06_portrait_anime_2d.jpg) | ![Closeup Portrait](docs/assets/showcase/07_portrait_closeup_natural.jpg) |
+
+> 📖 Full copy-paste prompts, negative prompts, parameter recipes (including night sky meteor shower), and an **AI Agent Prompting & Parameter Checklist** are available in **[docs/RTX20XX_FIELD_GUIDE_ZH.md](docs/RTX20XX_FIELD_GUIDE_ZH.md)**.
+
 ### 2. Synchronized Video + 32 kHz Stereo Audio (`640×384`, 24 fps, 124 frames = 5.2 s)
 | Mode | DiT (6 steps) | VAE Decode | 5.2s Render Total | Resident Blocks |
 | :--- | :---: | :---: | :---: | :---: |

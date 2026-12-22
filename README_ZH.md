@@ -80,6 +80,18 @@
 
 > 💡 更多实战经验（清晰度与人脸像素规则、`refmod` 多图训练、`--steps 12`、SeedVR2 保脸超分、FL2VA 首帧锚定与音轨增益、Windows 脚本避坑）详见 **[6GB 实战与踩坑指南（docs/RTX20XX_FIELD_GUIDE_ZH.md）](docs/RTX20XX_FIELD_GUIDE_ZH.md)**。
 
+### 实测样图展示（均由 RTX 2060 6GB 本地 `tela` 直出）
+
+| 纪实写实（`2048×1152`） | 街拍抓拍（`2048×1152`） | 城市风光（`2048×1152`） |
+| :---: | :---: | :---: |
+| ![纪实写实](docs/assets/showcase/01_documentary_workers_2k.jpg) | ![摩托车街拍](docs/assets/showcase/02_street_motorcycle_2k.jpg) | ![紫金山俯瞰南京](docs/assets/showcase/03_cityscape_nanjing_2k.jpg) |
+
+| 写实人像（12 步半身） | 同主体二次元 2D 切换 | 自然窗光特写（12 步） |
+| :---: | :---: | :---: |
+| ![写实人像](docs/assets/showcase/05_portrait_realistic_12step.jpg) | ![二次元动画风](docs/assets/showcase/06_portrait_anime_2d.jpg) | ![自然窗光特写](docs/assets/showcase/07_portrait_closeup_natural.jpg) |
+
+> 📖 以上 7 组样图（含流星雨夜景）的**完整可复用 Prompt、参数配置与 AI Agent 生图自检协议**已整理在 **[实战与踩坑指南 · 第八/九节](docs/RTX20XX_FIELD_GUIDE_ZH.md#八实测样图与可直接抄作业的生图配方给用户与-ai-agent)**，方便你和你的 AI 直接抄作业出好图。
+
 ### 2. 音画同步视频（`640×384`，24 fps，124 帧 = 5.2 秒，含 32 kHz 立体声音轨）
 | 模式 | DiT 6 步耗时 | VAE 解码 | 5.2s 渲染总计 | 显存常驻层 |
 | :--- | :---: | :---: | :---: | :---: |

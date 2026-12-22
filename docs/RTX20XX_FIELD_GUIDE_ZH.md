@@ -138,3 +138,71 @@ tela.exe render -i in.png --upscaler relayvsr:x2 --vram-budget 3gb -o out_4k.png
 | 音画视频（6 步融合模型，单窗） | `640×960` · 124 帧（5.2s） | **~6–7 min** |
 | 音画视频（25 步基础模型，单窗） | `640×960` · 124 帧（5.2s） | **~23 min** |
 | 社区实测：CMP 40HX 8GB（解锁版） | `0.56 MP` 静图（`v0.4.27`） | **67.5 s**（感谢 `@cosmos4343`） |
+
+---
+
+## 八、实测样图与可直接抄作业的生图配方（给用户与 AI Agent）
+
+以下全部样图均在 **RTX 2060 6GB（80W 移动端）+ 32GB 内存** 本地 `tela` 实测生成，每组附带**可直接复用的提示词结构与出图要点**，方便用户和你的 AI 编程助手（Antigravity / Cursor / Claude Code / DeepSeek 等）直接照抄出好图。
+
+### 案例 1：超写实纪实街拍（`2048×1152` · 自然光影与生活细节）
+
+![纪实街拍：两个农民工大树下乘凉](assets/showcase/01_documentary_workers_2k.jpg)
+
+- **出图关键**：写实题材切忌堆砌空洞的 `8k, masterpiece`，要写清**具体环境道具 + 光影方向 + 皮肤/织物磨损细节 + 镜头焦段**（如 `50mm f/2.2`、斑驳树影、褪色灰蓝工装、安全帽、不锈钢保温杯、背景微虚化的电动车与街道），反向词务必加 `plastic skin, overly smooth skin, studio lighting, posed`。
+- **参考 Prompt**：
+  ```text
+  Candid documentary street photograph of two middle-aged Chinese construction workers resting and cooling off in the deep shade beneath a huge lush old locust tree on a hot summer afternoon in China. Sun-tanned weathered faces, natural wrinkles, relaxed expressions sitting side by side on a worn concrete curb chatting. Faded dusty work shirts, white cotton towel draped over shoulder, two scratched yellow plastic hard hats on the ground beside a stainless steel thermos and mineral water bottle. Dense green tree canopy casting dappled sunlight, sunlit Chinese street with parked electric scooter out of focus in background. Shot on 35mm full-frame camera, 50mm f/2.2 lens, natural daylight, authentic skin pores, fabric texture, raw documentary realism, unposed.
+  ```
+- **参考 Negative Prompt**：
+  ```text
+  blurry, out of focus, soft focus, low resolution, cgi, 3d render, plastic skin, overly smooth skin, studio lighting, posed, watermark, text, distorted anatomy, extra fingers
+  ```
+
+---
+
+### 案例 2：动态街拍抓拍 & 广角城市风光 & 星空夜景（`2048×1152` 2K）
+
+| 动态抓拍（摩托车骑士） | 城市广角（紫金山俯瞰南京城） | 夜景星空（流星雨 · 收敛自然版） |
+| :---: | :---: | :---: |
+| ![摩托车街拍 2K](assets/showcase/02_street_motorcycle_2k.jpg) | ![紫金山俯瞰南京城 2K](assets/showcase/03_cityscape_nanjing_2k.jpg) | ![流星雨夜景 2K](assets/showcase/04_night_meteor_shower_2k.jpg) |
+
+- **动态抓拍要点**：写明 `candid roadside telephoto panning shot, subtle motion blur on asphalt and wheels, sharp focus on rider and helmet, natural daylight`，避免整张图静态发死。
+- **城市风光要点**：写清**机位高度 + 前景/中景/远景三层纵深**（如前景紫金山翠绿林冠 → 中景玄武湖与紫峰大厦天际线 → 远景长江与薄雾山峦 + 黄金时刻侧逆光），画面层次会远超泛泛而谈的风景词。
+- **夜景流星雨避坑**：模型默认容易把流星画得像“火球/导弹”一样又粗又近；要加上 `delicate thin distant shooting stars, fine faint glowing trails high in the night sky, subtle realistic astrophotography, wide-angle 24mm long exposure`，并用常驻服务换种子连抽 2–3 张挑最自然的一张。
+
+---
+
+### 案例 3：人像写实 vs 二次元同主体切换 + 半身近景清晰度（`--steps 12`）
+
+| 写实人像（半身近景 · 12 步） | 同主体二次元 2D 动画风 | 原创自然窗光特写（12 步） |
+| :---: | :---: | :---: |
+| ![写实人像](assets/showcase/05_portrait_realistic_12step.jpg) | ![二次元动画风](assets/showcase/06_portrait_anime_2d.jpg) | ![自然窗光特写](assets/showcase/07_portrait_closeup_natural.jpg) |
+
+- **清晰度黄金法则**：同样是 2K/1.5K 竖图，半身/特写构图（`upper body shot` / `close-up portrait`）让脸部占到 `400+ px`，配合 **`--steps 12`**，睫毛、瞳孔高光、发丝细节肉眼可见地清晰；全身远景切忌强求脸部微距细节。
+- **写实人像模板**：
+  ```text
+  photorealistic portrait photograph, real person, natural skin texture with visible pores, soft natural window daylight, 1girl, solo, adult woman, 20 years old, long fluffy white-silver hair with soft bangs, big sparkling light blue eyes, soft blush, bright happy smile, pastel pink and white oversized hoodie, facing the viewer, peace sign beside face, upper body shot, 50mm portrait lens, shallow depth of field, fine detailed skin texture
+  ```
+- **同主体切 2D 二次元模板**（替换风格头尾词，保留主体特征）：
+  ```text
+  2d anime illustration, anime artwork, cel shading, clean lineart, flat colour, soft pastel palette, high quality anime art, 1girl, solo, adult woman, 20 years old, long fluffy white hair with soft bangs, bright lively eyes, pastel pink and white oversized hoodie, peace sign beside face, upper body shot, crisp line art, detailed eyes
+  ```
+
+---
+
+## 九、给 AI Agent 的 `tela` 生图自检协议（可直接喂给你的 AI）
+
+如果你让 AI 助手（Antigravity / Claude Code / Cursor / DeepSeek）帮你调 `tela.exe` 生图或生视频，可以把以下规则直接放进项目规则里，能避开 90% 的返工：
+
+1. **分辨率必须是 32 的倍数**：常用横图 `2048×1152`、竖图 `1024×1536` / `1536×2048` / `1920×2880`、极速方图 `1024×1024`。
+2. **人像清晰度优先改构图 + `--steps 12`**：需要清晰五官时用 `upper body shot` / `close-up` 保证脸宽 ≥ 350 px，静图 CLI 加 `--steps 12 --cfg 1.0`；不要用 6 步远景小脸再寄希望于超分。
+3. **写实词要具体，禁用空洞堆词**：明确「主体年龄/衣着/动作 + 具体道具 + 光影方向 + 焦段景深」，反向词带上 `plastic skin, cgi, 3d render, studio lighting, blurry, extra fingers`。
+4. **身份一致（`refmod`）遵守预算上限**：用 3 张不同景别裁切训练 `refmod`；推理时 `--refmod name:1.0:2` 最多叠加 **1 份** `--ref`，且 6GB 显存垫图分辨率不超过 `1024×1536`。
+5. **Turing `sm_75` 硬件铁律**：
+   - 必须 `--quant dit=w4a8 --quant text=int4`；
+   - 视频必须 **`--spark off`**（`sm_75` 不支持 `--spark on`）；
+   - 显式 `--checkpoint` 跑 6 步融合视频必须补 `--sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`，合法帧数 `17k+5`（推荐 124 帧单窗），音轨偏轻用 ffmpeg `+25dB` 无损拷贝视频流补增益。
+6. **大面积修改别用 inpaint**：蒙版超过画面 40% 时直接用 `refmod` + 新提示词整图重出；局部小蒙版走 CLI `--canvas --mask`（不加 `--ref`，尺寸 32 倍数）。
+7. **超分首选原生 `seedvr2:x2` / `relayvsr:x2`**：加 `--vram-budget 3gb`；若要求人脸 100% 不改容，脸部区域用 Lanczos 与超分图做椭圆羽化合成。
+
