@@ -5,8 +5,10 @@
 #include "gpu/profile.h"
 #include "lora/lora.h"
 #include "models/common/dial.h"
+#include "models/common/spectral.h"
 #include "plan/plan.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -20,6 +22,20 @@
 namespace tela::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
+enum class PreviewVaeMode : std::uint8_t { auto_, required, explicit_path, off };
+
+struct PreviewVaeSpec {
+  PreviewVaeMode mode = PreviewVaeMode::auto_;
+  std::filesystem::path path;
+  float fps = 0.f;
+  bool operator==(const PreviewVaeSpec&) const = default;
+};
+
+struct PreviewSpec {
+  PreviewMode hud = PreviewMode::auto_;
+  PreviewVaeSpec vae{};
+  bool operator==(const PreviewSpec&) const = default;
+};
 
 struct UpscalerSpec {
   std::filesystem::path checkpoint;
@@ -81,6 +97,7 @@ struct Options {
   std::filesystem::path spill_dir;
   int gpu_limit = 100;
   PreviewMode preview = PreviewMode::auto_;
+  PreviewVaeSpec preview_vae;
   bool is_cache = true;
   bool is_preload_codecs = false;
   bool is_oneshot = false;
@@ -97,6 +114,7 @@ struct Options {
   std::string text_quant;
   std::optional<UpscalerSpec> upscaler;
   ControlSpec controlnet;
+  tela::spectral::Config spectral;
   std::filesystem::path control;
   PromptRefs prompt_refs;
   std::vector<std::string> extra;
@@ -108,6 +126,8 @@ struct Options {
   bool has_explicit_spill_dir = false;
   bool has_explicit_gpu_limit = false;
   bool has_explicit_preload_codecs = false;
+  bool is_strict_fastpath = false;
+  bool has_explicit_strict_fastpath = false;
   bool has_explicit_text_encoder = false;
   bool has_explicit_text_quant = false;
   bool has_explicit_cfg = false;
@@ -136,11 +156,13 @@ Options parse(std::span<const std::string_view> pairs, Options base = {});
 Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base = {},
                                bool allow_auto_preset = true,
                                const std::filesystem::path& default_preset = {});
+PreviewSpec parse_preview_spec(std::string_view key, std::string_view value);
 UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
 ControlSpec parse_control_spec(std::string_view key, std::string_view value);
 void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
 void validate_dials(const Options& opts, const ModelSpec& spec);
 void validate_prompt_refs(const Options& opts, const ModelSpec& spec);
+void validate_spectral_trace(const Options& opts, const ModelSpec& spec);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;
@@ -148,6 +170,7 @@ const OptionDef* find_option(std::string_view normalized_key, const Family* fami
 const OptionDef* find_option_by_role(OptionRole role, const Family* family = nullptr) noexcept;
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
+std::filesystem::path find_data_file(std::string_view name, const std::filesystem::path& exe_dir = {});
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
 std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
@@ -155,6 +178,16 @@ RenderMeta render_meta(const tela_engine* engine);
 ResidencyStatus residency_status(const tela_engine* engine) noexcept;
 std::filesystem::path resolved_checkpoint(const tela_engine* engine);
 std::string resolved_preset_label(const tela_engine* engine);
+struct AudioStateView {
+  std::span<const float> data;
+  std::array<int, 4> shape{};
+  int ndim = 0;
+};
+AudioStateView last_audio_state(const tela_engine* engine) noexcept;
+bool render_stream(tela_engine* engine, const tela_inputs& inputs, const RenderIO& io, tela_outputs& outputs);
+const std::atomic<bool>* cancel_flag(const tela_engine* engine) noexcept;
+ModelSpec active_model_spec(const tela_engine* engine) noexcept;
+std::optional<ModelSpec> active_upscaler_spec(const tela_engine* engine) noexcept;
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {

@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "engine/engine_internal.h"
 #include "engine/inpaint.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -193,6 +195,7 @@ void test_latent_canvas_rejections() {
     check::require(check::error_of([&] { pipeline::check_canvas_options(opts); }).find("cannot be combined") !=
                        std::string::npos, "latent canvas preflight rejects " + param);
     rejects("cannot be combined");
+    rejects("still or video --canvas");
   }
   opts.pack.is_facefix = false;
   std::filesystem::resize_file(opts.canvas, std::filesystem::file_size(opts.canvas) - 1);
@@ -241,6 +244,104 @@ void test_mask_spec_and_options() {
                    (void)model::parse(bad);
                  }).empty(),
                  "denoise>1 throws");
+
+  {
+    check::require(!check::error_of([&] {
+                     const std::vector<std::string_view> old_lv = {"lock-video=on"};
+                     (void)model::parse(old_lv);
+                   }).empty(),
+                   "lock-video is removed and rejected as unknown");
+
+    const check::ScratchDir td("dub_options");
+    const std::filesystem::path vid = td.dir / "clip.mp4";
+    const std::filesystem::path vid2 = td.dir / "clip2.mp4";
+    const std::filesystem::path img = td.dir / "frame.png";
+    const std::filesystem::path lat = td.dir / "lat.safetensors";
+    const std::filesystem::path msk = td.dir / "mask.png";
+    std::ofstream(vid) << "stub";
+    std::ofstream(vid2) << "stub";
+    std::ofstream(img) << "stub";
+    std::ofstream(lat) << "stub";
+    std::ofstream(msk) << "stub";
+
+    const std::string dub_arg = "dub=" + vid.string();
+    const std::string dub2_arg = "dub=" + vid2.string();
+    const std::vector<std::string_view> dub_on = {dub_arg};
+    const model::Options ok_dub = model::parse(dub_on);
+    check::require(ok_dub.dub == vid && ok_dub.canvas.empty() && ok_dub.pack.is_lock_video,
+                   "options parses dub=<video> without setting canvas");
+    pipeline::check_canvas_options(ok_dub);
+
+    const std::vector<std::string_view> dub_override = {dub_arg, dub2_arg};
+    const model::Options over = model::parse(dub_override);
+    check::require(over.dub == vid2 && over.pack.is_lock_video, "second dub=<video> overrides first");
+
+    const std::vector<std::string_view> dub_off = {dub_arg, "dub=off"};
+    const model::Options cleared = model::parse(dub_off);
+    check::require(cleared.dub.empty() && !cleared.pack.is_lock_video, "dub=off clears dub and is_lock_video");
+    pipeline::check_canvas_options(cleared);
+
+    const std::vector<std::string_view> dub_none = {dub_arg, "dub=none"};
+    const model::Options cleared_none = model::parse(dub_none);
+    check::require(cleared_none.dub.empty() && !cleared_none.pack.is_lock_video, "dub=none clears dub");
+
+    model::Options partial_dub = ok_dub;
+    partial_dub.has_explicit_audio_mode = true;
+    partial_dub.pack.audio_mode = AudioMode::forced;
+    partial_dub.pack.audio_window = {500, 1500};
+    pipeline::check_canvas_options(partial_dub);
+
+    auto expect_dub_err = [](const model::Options& o, const char* msg) {
+      const std::string err = check::error_of([&] { pipeline::check_canvas_options(o); });
+      check::require(err.find("--dub") != std::string::npos, std::string(msg) + ": " + err);
+    };
+
+    model::Options bad_canvas = ok_dub;
+    bad_canvas.canvas = vid2;
+    expect_dub_err(bad_canvas, "dub rejects --canvas");
+
+    model::Options bad_img = ok_dub;
+    bad_img.dub = img;
+    expect_dub_err(bad_img, "dub rejects image input");
+
+    model::Options bad_lat = ok_dub;
+    bad_lat.dub = lat;
+    expect_dub_err(bad_lat, "dub rejects latent safetensors");
+
+    model::Options bad_none = ok_dub;
+    bad_none.pack.audio_mode = AudioMode::none;
+    expect_dub_err(bad_none, "dub rejects audio=none");
+
+    model::Options bad_forced = ok_dub;
+    bad_forced.has_explicit_audio_mode = true;
+    bad_forced.pack.audio_mode = AudioMode::forced;
+    bad_forced.pack.audio_window = {};
+    expect_dub_err(bad_forced, "dub rejects full audio=forced");
+
+    model::Options bad_mask = ok_dub;
+    bad_mask.mask.path = msk;
+    expect_dub_err(bad_mask, "dub rejects --mask");
+
+    model::Options bad_ff = ok_dub;
+    bad_ff.pack.is_facefix = true;
+    expect_dub_err(bad_ff, "dub rejects --facefix");
+
+    model::Options bad_den = ok_dub;
+    bad_den.pack.denoise = 0.7f;
+    expect_dub_err(bad_den, "dub rejects --denoise < 1.0");
+
+    model::Options bad_dwd = ok_dub;
+    bad_dwd.dwd_adapter = lat;
+    expect_dub_err(bad_dwd, "dub rejects --dwd-adapter");
+
+    model::Options bad_lu = ok_dub;
+    bad_lu.latent_upscaler.checkpoint = lat;
+    expect_dub_err(bad_lu, "dub rejects --latent-upscaler");
+
+    model::Options bad_up = ok_dub;
+    bad_up.upscaler = engine::UpscalerSpec{.checkpoint = lat};
+    expect_dub_err(bad_up, "dub rejects --upscaler");
+  }
 }
 
 void test_mask_ops_and_latent_reduction() {
@@ -312,16 +413,60 @@ void test_mean_reduction_keeps_a_feathered_edge() {
 }
 
 void test_denoise_sigmas() {
-  const std::vector<float> knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
-  const std::vector<float> full = inpaint::denoise_sigmas(knots, 1.f, model::shift_video);
-  check::require(full == knots, "denoise=1.0 preserves knots verbatim");
+  const auto eq_vec = [](const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i)
+      if (std::fabs(a[i] - b[i]) > 1e-6f) return false;
+    return true;
+  };
 
-  const std::vector<float> half = inpaint::denoise_sigmas(knots, 0.5f, model::shift_video);
-  check::require(half.size() >= 4, "denoise=0.5 produces multi-step schedule");
-  check::require(std::abs(half.front() - 0.5f) < 1e-6f && half.back() == 0.f,
-                 "denoise=0.5 starts at 0.5 and ends at 0.0");
-  for (std::size_t i = 1; i < half.size(); ++i)
-    check::require(half[i] < half[i - 1], "denoise sigmas strictly decrease");
+  const std::vector<float> pika = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
+  check::require(inpaint::denoise_sigmas(pika, 1.f) == pika, "denoise=1.0 preserves knots verbatim");
+  check::require(eq_vec(inpaint::denoise_sigmas(pika, 0.8f), {0.8f, 0.571429f, 0.333333f, 0.0f}),
+                 "Pika denoise=0.8 slices directly on Pika knots without shift_video resynthesis");
+  check::require(eq_vec(inpaint::denoise_sigmas(pika, 0.5f), {0.5f, 0.333333f, 0.0f}),
+                 "Pika denoise=0.5 slices remaining knots (<0.5) instead of synthesizing 4 shift_video=12 steps");
+
+  const std::vector<float> pdd6 = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.75f), {0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "H3-Image PDD denoise=0.75 snaps to exact knot 3");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.80f), {0.80f, 0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "H3-Image PDD denoise=0.80 prepends 0.80 and preserves remaining PDD knots");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.95f), {0.95f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "H3-Image PDD denoise=0.95 prepends 0.95 and preserves remaining PDD knots");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.20f), {0.20f, 0.0f}),
+                 "H3-Image PDD denoise=0.20 produces single step to 0.0");
+
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.75005f), {0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "denoise within +1e-4 of knot snaps to knot without micro-step");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 0.74995f), {0.75f, 0.5327739f, 0.2320089f, 0.0f}),
+                 "denoise within -1e-4 of knot snaps to knot without micro-step");
+  check::require(inpaint::denoise_sigmas(pdd6, 0.99995f) == pdd6,
+                 "denoise within 1e-4 of top knot snaps to full schedule");
+  check::require(eq_vec(inpaint::denoise_sigmas(pdd6, 5e-5f), {5e-5f, 0.0f}),
+                 "tiny denoise near 0.0 never snaps to terminal 0.0");
+
+  const std::vector<float> shifted = model::shifted_schedule(20, 5.0f);
+  const std::vector<float> sliced = inpaint::denoise_sigmas(shifted, 0.6f);
+  check::require(sliced.size() >= 2 && std::fabs(sliced.front() - 0.6f) <= 1e-4f && sliced.back() == 0.f,
+                 "standard shifted schedule slices cleanly at denoise=0.6");
+  for (std::size_t i = 1; i < sliced.size(); ++i)
+    check::require(sliced[i] < sliced[i - 1], "sliced shifted schedule strictly decreases");
+  std::vector<float> tail_expected;
+  for (float s : shifted)
+    if (s < sliced.front() - 1e-4f) tail_expected.push_back(s);
+  check::require(std::vector<float>(sliced.begin() + 1, sliced.end()) == tail_expected,
+                 "sliced shifted schedule preserves every remaining shifted knot verbatim");
+
+  check::require(!check::error_of([] { (void)inpaint::denoise_sigmas(std::vector<float>{1.f}, 0.5f); }).empty(),
+                 "base_knots with <2 sigmas throws");
+  check::require(!check::error_of([&] { (void)inpaint::denoise_sigmas(pdd6, 0.f); }).empty(),
+                 "denoise=0 throws");
+  check::require(!check::error_of([&] { (void)inpaint::denoise_sigmas(pdd6, 1.1f); }).empty(),
+                 "denoise>1 throws");
+  check::require(
+      !check::error_of([&] { (void)inpaint::denoise_sigmas(pdd6, std::numeric_limits<float>::quiet_NaN()); }).empty(),
+      "NaN denoise throws");
 }
 
 void test_facefix_crop_and_compositing() {
@@ -421,8 +566,9 @@ void test_pack_and_modulation_invariants() {
   settings.diff_diffusion = DiffDiffusion::auto_;
   const model::Request dd_req = pack(enc, in, settings);
   check::require(dd_req.diff_diffusion, "diff_diffusion=auto activates on soft mask");
-  const float tau0 = model::diff_threshold_for_step(dd_req, 0, false);
-  const float tau_last = model::diff_threshold_for_step(dd_req, int(dd_req.sigmas.size()) - 2, true);
+  const float tau0 = model::diff_threshold_for_step(dd_req.sigmas, 0, dd_req.diff_diffusion, false);
+  const float tau_last =
+      model::diff_threshold_for_step(dd_req.sigmas, int(dd_req.sigmas.size()) - 2, dd_req.diff_diffusion, true);
   check::require(tau0 > 0.f && tau0 < 1.f && tau_last < 0.f,
                  "diff threshold active on early steps and soft-blend on final output step");
   const model::Modulation dd_mod = model::assign_modulation(dd_req, dd_req.sigmas[0], tau0);
@@ -528,6 +674,190 @@ void test_pack_and_modulation_invariants() {
                      "make_window_request sizes text, cond_video, and layout rows to max across all windows");
     }
   }
+  {
+    const std::vector<std::string_view> default_dub = {"dub=clip.mp4"};
+    model::Options o = model::parse(default_dub);
+    check::require(o.pack.is_lock_video && !o.has_explicit_audio_mode,
+                   "default --dub <video> leaves has_explicit_audio_mode false");
+    engine::inpaint::CanvasMedia cm;
+    cm.audio_samples = 32000;
+    cm.audio_rate = 32000;
+    cm.audio.assign(std::size_t(cm.audio_samples) * 2, 0.1f);
+    std::vector<float> buf;
+    tela_inputs eff{};
+    eff.frames = 22;
+    engine::resolve_render_audio(eff, o.pack, o.has_explicit_audio_mode, buf, cm, 22);
+    check::require(o.pack.audio_mode == engine::AudioMode::generate,
+                   "resolve_render_audio defaults --dub to AudioMode::generate even when source video has audio");
+  }
+}
+
+void test_common_diff_threshold_and_parse() {
+  const std::vector<float> h3_sigmas = {1.0f, 0.8f, 0.4f, 0.0f};
+  check::require(model::diff_threshold_for_step(h3_sigmas, 0, false, false) < 0.f,
+                 "diff_threshold_for_step returns -1 when disabled");
+  check::require(model::diff_threshold_for_step(std::vector<float>{1.f}, 0, true, false) < 0.f,
+                 "diff_threshold_for_step returns -1 for <2 sigmas");
+  check::require(model::diff_threshold_for_step(h3_sigmas, -1, true, false) < 0.f &&
+                     model::diff_threshold_for_step(h3_sigmas, 3, true, false) < 0.f,
+                 "diff_threshold_for_step returns -1 out of range");
+  check::require(std::abs(model::diff_threshold_for_step(h3_sigmas, 0, true, false) - 0.8f) < 1e-6f &&
+                     std::abs(model::diff_threshold_for_step(h3_sigmas, 1, true, true) - 0.4f) < 1e-6f &&
+                     std::abs(model::diff_threshold_for_step(h3_sigmas, 2, true, false) - 0.0f) < 1e-6f &&
+                     model::diff_threshold_for_step(h3_sigmas, 2, true, true) < 0.f,
+                 "diff_threshold_for_step matches exact H3 ratio and final-output -1");
+
+  const std::vector<float> id4_sigmas = {0.90f, 0.55f, 0.20f, 0.000553f};
+  check::require(std::abs(model::diff_threshold_for_step(id4_sigmas, 0, true, false) - (0.55f / 0.90f)) < 1e-6f &&
+                     std::abs(model::diff_threshold_for_step(id4_sigmas, 2, true, false) - (0.000553f / 0.90f)) < 1e-6f &&
+                     model::diff_threshold_for_step(id4_sigmas, 2, true, true) < 0.f,
+                 "diff_threshold_for_step handles non-zero terminal sigma cleanly");
+
+  check::require(inpaint::parse_diff_diffusion("diff-diffusion", "auto") == DiffDiffusion::auto_ &&
+                     inpaint::parse_diff_diffusion("diff-diffusion", "on") == DiffDiffusion::on &&
+                     inpaint::parse_diff_diffusion("diff-diffusion", "off") == DiffDiffusion::off &&
+                     !check::error_of([] { (void)inpaint::parse_diff_diffusion("diff-diffusion", "bogus"); }).empty(),
+                 "parse_diff_diffusion parses auto/on/off and rejects invalid values");
+
+  constexpr int h = 32, w = 48, ch = 128;
+  std::vector<float> px(std::size_t(h) * w, 0.f);
+  for (int y = 0; y < 16; ++y)
+    for (int x = 16; x < 32; ++x) px[std::size_t(y) * w + x] = 0.5f;
+  for (int y = 16; y < 32; ++y)
+    for (int x = 32; x < 48; ++x) px[std::size_t(y) * w + x] = 1.0f;
+
+  const inpaint::MaskGrid grid{
+      .latent_channels = ch, .spatial_stride = 16, .spatial_multiple = 16, .temporal_stride = 1,
+      .reduce = inpaint::Reduce::mean};
+  const std::vector<float> out = inpaint::reduce_mask_to_latent(px, 1, h, w, grid);
+  constexpr int lh = h / 16, lw = w / 16, plane = lh * lw;
+  check::require(out.size() == std::size_t(ch) * plane, "128ch stride-16 latent mask size");
+  for (int p = 0; p < plane; ++p) {
+    const float expected = (p == 1) ? 0.5f : ((p == 5) ? 1.0f : 0.0f);
+    for (int c = 0; c < ch; ++c) {
+      check::require(std::abs(out[std::size_t(c) * plane + p] - expected) < 1e-6f, "128ch stride-16 indexing exact");
+    }
+  }
+}
+
+void test_audio_state_stop_resume_roundtrip() {
+  const check::ScratchDir tmp("audio_state_roundtrip");
+  constexpr int k_w = 128, k_h = 128, k_frames = 22, k_text = 4;
+  tela_inputs in{};
+  in.width = k_w, in.height = k_h, in.frames = k_frames, in.seed = 77, in.prompt = "resume audio state";
+
+  PackSettings s1_pack{};
+  s1_pack.knots = {1.0f, 0.9f, 0.75f, 0.55f, 0.3f, 0.0f};
+  s1_pack.sampler = model::Sampler::lcm;
+  s1_pack.audio_mode = AudioMode::generate;
+
+  const Geometry g = geometry(in, s1_pack);
+  const int lh = g.height / 16, lw = g.width / 16;
+  const std::size_t vf = std::size_t(model::latent_channels) * g.video_t * lh * lw;
+  const std::size_t af = std::size_t(model::audio_in) * model::audio_streams * g.audio_t;
+
+  Encoded enc1{};
+  enc1.prompt.tags.assign(k_text, 1);
+  enc1.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+  const model::Request s1_req = pack(enc1, in, s1_pack);
+  check::require(s1_req.step_noise_audio.size() == 4, "5-step LCM pass1 has 4 step_noise_audio buffers");
+
+  std::vector<float> video_x0(vf, 0.125f);
+  std::vector<float> audio_x0(af), audio_st(af);
+  for (std::size_t i = 0; i < af; ++i) {
+    audio_x0[i] = float(int(i % 19) - 9) * 0.05f;
+    audio_st[i] = float(int(i % 29) - 14) * 0.125f;
+  }
+
+  const std::filesystem::path state_path = tmp.dir / "pass1_step3.safetensors";
+  const std::pair<std::string, TensorView> tensors[] = {
+      {"video", {Dtype::f32, {model::latent_channels, g.video_t, lh, lw},
+                 reinterpret_cast<const std::byte*>(video_x0.data()), vf * sizeof(float)}},
+      {"audio", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t},
+                 reinterpret_cast<const std::byte*>(audio_x0.data()), af * sizeof(float)}},
+      {"audio_state", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t},
+                       reinterpret_cast<const std::byte*>(audio_st.data()), af * sizeof(float)}},
+  };
+  write_safetensors(state_path, tensors);
+
+  model::Options opts;
+  opts.canvas = state_path;
+  opts.pack = s1_pack;
+  opts.pack.resume_step = 3;
+  tela_inputs eff = in;
+  pipeline::CanvasState canvas;
+  inpaint::CanvasMedia cm;
+  pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm);
+  check::require(canvas.active && canvas.encoded.audio_latent == audio_x0 && canvas.encoded.audio_state == audio_st &&
+                     canvas.encoded.audio_t == g.audio_t,
+                 "read_latent_canvas round-trips audio and audio_state verbatim");
+
+  Encoded enc2 = enc1;
+  enc2.canvas = canvas.encoded;
+  const model::Request resumed = pack(enc2, eff, opts.pack);
+  check::require(resumed.sigmas == std::vector<float>({0.55f, 0.3f, 0.0f}), "resume_step=3 slices exact sigma tail");
+  check::require(resumed.audio == audio_st, "resume_step=3 carries exact audio_state without re-noising");
+  check::require(resumed.step_noise_audio.size() == 1 && resumed.step_noise_audio[0] == s1_req.step_noise_audio[3],
+                 "resume_step=3 aligns step_noise_audio with pass1[3] for exact same-seed continuity");
+
+  PackSettings locked_pack = opts.pack;
+  locked_pack.audio_mode = AudioMode::locked_latent;
+  const model::Request locked_req = pack(enc2, eff, locked_pack);
+  check::require(locked_req.audio != audio_st && locked_req.mask_audio.size() == af,
+                 "locked_latent ignores audio_state and pins clean audio_latent");
+
+  PackSettings refine_pack = s1_pack;
+  refine_pack.resume_step = 0;
+  refine_pack.denoise = 0.5f;
+  const model::Request refine_req = pack(enc2, eff, refine_pack);
+  check::require(refine_req.audio != audio_st, "denoise refine without resume_step re-noises clean audio");
+
+  Encoded legacy_enc = enc2;
+  legacy_enc.canvas.audio_state.clear();
+  const model::Request legacy_req = pack(legacy_enc, eff, opts.pack);
+  check::require(legacy_req.audio != audio_st && legacy_req.audio.size() == af,
+                 "legacy latent canvas without audio_state still resumes cleanly");
+
+  const std::filesystem::path bad_len = tmp.dir / "bad_audio_state_len.safetensors";
+  std::vector<float> wrong_st(std::size_t(model::audio_in) * model::audio_streams * (g.audio_t + 1), 0.f);
+  const std::pair<std::string, TensorView> bad_tensors[] = {
+      tensors[0], tensors[1],
+      {"audio_state", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t + 1},
+                       reinterpret_cast<const std::byte*>(wrong_st.data()), wrong_st.size() * sizeof(float)}},
+  };
+  write_safetensors(bad_len, bad_tensors);
+  opts.canvas = bad_len;
+  check::require(check::error_of([&] { pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm); })
+                         .find("audio_state") != std::string::npos,
+                 "mismatched audio_state time dimension rejected");
+
+  const std::filesystem::path bad_nan = tmp.dir / "bad_audio_state_nan.safetensors";
+  std::vector<float> nan_st = audio_st;
+  nan_st.back() = std::numeric_limits<float>::quiet_NaN();
+  const std::pair<std::string, TensorView> nan_tensors[] = {
+      tensors[0], tensors[1],
+      {"audio_state", {Dtype::f32, {model::audio_in, model::audio_streams, g.audio_t},
+                       reinterpret_cast<const std::byte*>(nan_st.data()), nan_st.size() * sizeof(float)}},
+  };
+  write_safetensors(bad_nan, nan_tensors);
+  opts.canvas = bad_nan;
+  check::require(check::error_of([&] { pipeline::prepare_canvas(opts, opts.pack, eff, canvas, cm); })
+                         .find("non-finite") != std::string::npos,
+                 "non-finite audio_state rejected");
+
+  check::require(engine::last_audio_state(nullptr).data.empty(), "last_audio_state(nullptr) is empty");
+  tela_engine eng;
+  check::require(engine::last_audio_state(&eng).data.empty(), "last_audio_state(empty) is empty");
+  eng.last_result.audio_state = audio_st;
+  eng.last_result.audio_latent_shape = {model::audio_in, model::audio_streams, g.audio_t, 0};
+  eng.last_result.audio_latent_ndim = 3;
+  const engine::AudioStateView view = engine::last_audio_state(&eng);
+  check::require(view.data.size() == af && view.ndim == 3 && view.shape[2] == g.audio_t &&
+                     view.data.data() == eng.last_result.audio_state.data(),
+                 "last_audio_state exposes populated stepped audio state");
+  eng.last_result.audio_latent_ndim = 5;
+  check::require(engine::last_audio_state(&eng).data.empty(),
+                 "last_audio_state rejects out-of-bounds ndim > shape.size()");
 }
 
 }
@@ -545,5 +875,7 @@ int main() {
     test_denoise_sigmas();
     test_facefix_crop_and_compositing();
     test_pack_and_modulation_invariants();
+    test_common_diff_threshold_and_parse();
+    test_audio_state_stop_resume_roundtrip();
   });
 }

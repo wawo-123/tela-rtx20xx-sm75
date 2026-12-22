@@ -7,9 +7,9 @@ import json
 import re
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu"}
+CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu", ".c"}
 TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
 
 INVARIANT_KEYWORDS = re.compile(
@@ -34,6 +34,8 @@ NARROW_PATH_VAR_RE = re.compile(
     r"(?:^|\s)(?:const\s+)?(?:std::filesystem|fs)::path\s+[A-Za-z_]\w*\s*\(\s*(?!\)|\"\"|std::u8string)[^),;{}\n]+\)\s*;"
 )
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
+BARE_CUDA_ARCH_RE = re.compile(r"^\s*#\s*(?:if|elif)\b[^\n]*\b__CUDA_ARCH__\b")
+DEFINED_CUDA_ARCH_RE = re.compile(r"\bdefined\s*(?:\(\s*__CUDA_ARCH__\s*\)|__CUDA_ARCH__\b)")
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|#\s*\[Agent\]|//\s*\[Agent\]")
 LEGACY_H3_RE = re.compile(
     r"\bnamespace\s+h3\b"
@@ -81,6 +83,64 @@ CPP_KEYWORDS = {
     "int8_t", "int16_t", "int32_t", "int64_t", "size_t", "std", "true", "false", "nullptr",
     "struct", "class", "enum", "template", "typename", "using", "namespace", "throw", "try", "catch",
 }
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+SLOP_FILENAME_RE = re.compile(r"_(?:helpers?|utils?|misc)\.(?:h|hpp|cuh|cpp|cc|cu|c)$", re.IGNORECASE)
+COMMON_STUTTER_RE = re.compile(r"_common\.[^.]+$", re.IGNORECASE)
+SHARED_FAMILY_STEM_RE = re.compile(
+    r"^(?:h3|ideogram4|seedvr2|relayvsr|qwen3vl|wan(?:[^a-z]|$))",
+    re.IGNORECASE,
+)
+SHARED_FAMILY_DIRS: tuple[str, ...] = (
+    "src/models/common/",
+    "src/nn/",
+    "src/kernels/",
+    "src/lora/",
+    "src/plan/",
+)
+LARGE_FILE_ADVISORY_CPP = 1000
+LARGE_FILE_ADVISORY_CUDA = 1500
+
+SLOP_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+SHARED_FAMILY_FILENAME_ALLOWLIST: frozenset[str] = frozenset()
+
+
+def _norm_rel(rel: str, pfx: str = "") -> str:
+    norm = rel.replace("\\", "/")
+    norm_pfx = pfx.replace("\\", "/")
+    return norm[len(norm_pfx) :] if norm_pfx and norm.startswith(norm_pfx) else norm
+
+
+def check_src_guardrails(rel: str, pfx: str = "") -> list[dict]:
+    trimmed = _norm_rel(rel, pfx)
+    if not trimmed.startswith("src/"):
+        return []
+    hits: list[dict] = []
+    path = PurePosixPath(trimmed)
+    parts = path.parts
+    name = path.name
+
+    is_slop = bool(SLOP_FILENAME_RE.search(name))
+    is_common_stutter = len(parts) >= 3 and parts[-2] == "common" and bool(COMMON_STUTTER_RE.search(name))
+    if (is_slop or is_common_stutter) and trimmed not in SLOP_FILENAME_ALLOWLIST:
+        reason = "redundant '_common' inside common/" if is_common_stutter else "slop suffix (_helper/_util/_misc)"
+        hits.append({
+            "line": 1,
+            "rule": "slop_filename",
+            "detail": f"forbidden filename '{name}' ({reason})",
+        })
+
+    if trimmed.startswith(SHARED_FAMILY_DIRS):
+        if SHARED_FAMILY_STEM_RE.search(path.stem) and trimmed not in SHARED_FAMILY_FILENAME_ALLOWLIST:
+            hits.append({
+                "line": 1,
+                "rule": "shared_family_filename",
+                "detail": f"model-family prefix in shared layer filename '{name}'",
+            })
+
+    return hits
 
 
 def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
@@ -300,6 +360,9 @@ def scan_cpp_file(
         if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})
 
+        if BARE_CUDA_ARCH_RE.match(code_part) and not DEFINED_CUDA_ARCH_RE.search(code_part):
+            hits.append({"line": idx, "rule": "bare_cuda_arch", "detail": stripped[:90]})
+
         if m := LEGACY_H3_RE.search(line.split("//", 1)[0]):
             hits.append({"line": idx, "rule": "legacy_h3_symbol", "detail": f"use tela::/TELA_*/tela_* instead of '{m.group(0)}'"})
 
@@ -398,8 +461,136 @@ def git_changed_files(root: Path, base: str) -> set[str]:
     return files
 
 
-def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = False, diff_base: str | None = None) -> dict:
+def find_dead_headers(root: Path, pfx: str, changed: set[str] | None) -> list[str]:
+    base_dir = root / pfx if pfx else root
+    cand_dirs = [base_dir / "src", base_dir / "apps"]
+    candidates: list[str] = []
+    for d in cand_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.suffix not in {".h", ".cuh"}:
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("third_party/") or "/third_party/" in rel:
+                continue
+            candidates.append(rel)
+    if not candidates:
+        return []
+
+    search_roots = [
+        base_dir / "src",
+        base_dir / "include",
+        base_dir / "apps" / "tela",
+        base_dir / "apps" / "bench",
+        base_dir / "apps",
+        base_dir / "tests",
+    ]
+    inc_re = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]', re.M)
+    included: set[str] = set()
+    scan_dirs = [base_dir / "src", base_dir / "apps", base_dir / "include", base_dir / "tests"]
+    for d in scan_dirs:
+        if not d.is_dir():
+            continue
+        for p in d.rglob("*"):
+            if not p.is_file() or p.suffix not in CPP_EXTS:
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("third_party/") or "/third_party/" in rel:
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for m in inc_re.finditer(txt):
+                inc = m.group(1)
+                for origin in (p.parent, *search_roots):
+                    cand = origin / inc
+                    if cand.is_file():
+                        try:
+                            included.add(cand.resolve().relative_to(root).as_posix())
+                        except ValueError:
+                            pass
+                        break
+    return [rel for rel in candidates if rel not in included and (changed is None or rel in changed)]
+
+
+def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[str] | None) -> list[str]:
+    base_dir = root / pfx if pfx else root
+    cmake_path = base_dir / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return []
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    cmake_text = re.sub(r"#[^\n]*", "", cmake_raw)
+
+    compiled: set[str] = set()
+    for m in re.finditer(r'([A-Za-z0-9_./-]+\.(?:cpp|cc|cu|c))\b', cmake_text):
+        cand = base_dir / m.group(1)
+        if cand.is_file():
+            try:
+                compiled.add(cand.resolve().relative_to(root).as_posix())
+            except ValueError:
+                pass
+
+    def add_glob(pattern: str, recursive: bool) -> None:
+        pat = pattern.strip().strip('"')
+        if not any(pat.endswith(ext) for ext in (".cpp", ".cc", ".cu", ".c")):
+            return
+        if recursive:
+            parent_str, _, leaf = pat.rpartition("/")
+            start = (base_dir / parent_str) if parent_str else base_dir
+            if start.is_dir():
+                for p in start.rglob(leaf):
+                    if p.is_file():
+                        try:
+                            compiled.add(p.resolve().relative_to(root).as_posix())
+                        except ValueError:
+                            pass
+        else:
+            for p in base_dir.glob(pat):
+                if p.is_file():
+                    try:
+                        compiled.add(p.resolve().relative_to(root).as_posix())
+                    except ValueError:
+                        pass
+
+    for m in re.finditer(r"\bfile\s*\(\s*(GLOB_RECURSE|GLOB)\b([^)]*)\)", cmake_text, re.S):
+        recursive = m.group(1) == "GLOB_RECURSE"
+        for tok in m.group(2).split():
+            add_glob(tok, recursive)
+    for m in re.finditer(r"\btela_library\s*\(([^)]*)\)", cmake_text, re.S):
+        toks = m.group(1).split()
+        for tok in toks[1:]:
+            add_glob(tok, recursive=True)
+
+    cand_dirs = [base_dir / "src", base_dir / "apps"]
+    if include_tests:
+        cand_dirs.append(base_dir / "tests")
+    dead: list[str] = []
+    for d in cand_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*")):
+            if not p.is_file() or p.suffix not in {".cpp", ".cc", ".cu", ".c"}:
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel.startswith("third_party/") or "/third_party/" in rel:
+                continue
+            if rel not in compiled and (changed is None or rel in changed):
+                dead.append(rel)
+    return dead
+
+
+def scan_repo(
+    root: Path,
+    include_tests: bool = False,
+    strict_cosmetic: bool = False,
+    diff_base: str | None = None,
+    check_stale_allowlists: bool | None = None,
+) -> dict:
     slices = build_slices(root)
+    pfx = "native/" if (root / "native" / "src").is_dir() else ""
+    check_stale = check_stale_allowlists if check_stale_allowlists is not None else (root.resolve() == REPO_ROOT)
     changed = git_changed_files(root, diff_base) if diff_base else None
     slice_files: dict[str, list[dict]] = collections.defaultdict(list)
     totals: dict[str, int] = collections.Counter()
@@ -410,15 +601,18 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
     body_hashes: dict[str, list[tuple[str, int, str]]] = collections.defaultdict(list)
     all_text_corpus: list[str] = []
     candidate_assets: list[str] = []
+    seen_src_files: set[str] = set()
+    large_files: list[dict] = []
     two_space_files = 0
     four_space_files = 0
 
     for p in sorted(root.rglob("*")):
         if not p.is_file():
             continue
-        if any(part.startswith(".git") or part.startswith("build") or part == ".agents" for part in p.parts):
+        rel_path = p.relative_to(root)
+        if any(part.startswith(".git") or part.startswith("build") or part == ".agents" for part in rel_path.parts):
             continue
-        rel = p.relative_to(root).as_posix()
+        rel = rel_path.as_posix()
         sl = classify_slice(rel, slices)
         if sl is None:
             continue
@@ -442,12 +636,19 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
         hits: list[dict] = []
         if is_cpp:
+            trimmed_rel = rel[len(pfx) :] if pfx and rel.startswith(pfx) else rel
+            if trimmed_rel.startswith("src/"):
+                seen_src_files.add(trimmed_rel)
+                thresh = LARGE_FILE_ADVISORY_CUDA if Path(rel).suffix.lower() in {".cu", ".cuh"} else LARGE_FILE_ADVISORY_CPP
+                if len(lines) > thresh and (changed is None or rel in changed):
+                    large_files.append({"file": rel, "loc": len(lines), "threshold": thresh})
             style = detect_indent_style(lines)
             if style == 2:
                 two_space_files += 1
             elif style == 4:
                 four_space_files += 1
             hits = scan_cpp_file(rel, text, lines, sl, helper_defs, block_hashes, lut_hashes, body_hashes)
+            hits.extend(check_src_guardrails(rel, pfx))
         else:
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
@@ -458,6 +659,24 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
         if hits:
             slice_files[sl].append({"file": rel, "loc": len(lines), "hit_count": len(hits), "hits": hits})
+
+    if check_stale:
+        stale_by_file: dict[str, list[dict]] = collections.defaultdict(list)
+        for allowlist_name, entries in (
+            ("SLOP_FILENAME_ALLOWLIST", SLOP_FILENAME_ALLOWLIST),
+            ("SHARED_FAMILY_FILENAME_ALLOWLIST", SHARED_FAMILY_FILENAME_ALLOWLIST),
+        ):
+            for entry_rel in sorted(entries):
+                if entry_rel not in seen_src_files:
+                    full_rel = f"{pfx}{entry_rel}"
+                    stale_by_file[full_rel].append({
+                        "line": 1,
+                        "rule": "stale_allowlist",
+                        "detail": f"missing/deleted file listed in {allowlist_name}; remove stale entry",
+                    })
+        for full_rel, shs in sorted(stale_by_file.items()):
+            sl_stale = classify_slice(full_rel, slices) or "2_models_nn"
+            slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
 
     # If the repo itself uses 2-space indentation (>= 50% of C++ files), drop indent_2space noise
     repo_is_2space = two_space_files >= four_space_files
@@ -487,6 +706,8 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
 
     corpus = "\n".join(all_text_corpus)
     dead_goldens = [rel for rel in candidate_assets if Path(rel).name not in corpus and (changed is None or rel in changed)]
+    dead_headers = find_dead_headers(root, pfx, changed)
+    dead_sources = find_dead_sources(root, pfx, include_tests, changed)
 
     def touches_changed(files_iter) -> bool:
         return changed is None or any(f in changed for f in files_iter)
@@ -528,6 +749,9 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
         "dup_luts": dup_luts[:25],
         "dup_bodies": dup_bodies[:25],
         "dead_goldens": dead_goldens,
+        "dead_headers": dead_headers,
+        "dead_sources": dead_sources,
+        "large_files": sorted(large_files, key=lambda x: -x["loc"]),
         "dup_blocks": [
             {"pair": list(pair), "samples": samples}
             for pair, samples in sorted(dup_blocks_by_pair.items(), key=lambda kv: -len(kv[1]))[:25]
@@ -544,6 +768,8 @@ def format_markdown(report: dict) -> str:
         + len(report["dup_bodies"])
         + len(report["dup_blocks"])
         + len(report["dead_goldens"])
+        + len(report["dead_headers"])
+        + len(report["dead_sources"])
     )
     if total_hits == 0 and total_dups == 0:
         lines.append("✅ **Clean** — 0 style, bug-pattern, or cross-repo duplicate hits in changed files.")
@@ -587,6 +813,14 @@ def format_markdown(report: dict) -> str:
         lines.append("**Unreferenced golden JSON fixtures**")
         for g in report["dead_goldens"][:8]:
             lines.append(f"- `{g}`")
+    if report["dead_headers"]:
+        lines.append("**Unincluded internal headers**")
+        for h in report["dead_headers"][:12]:
+            lines.append(f"- `{h}`")
+    if report["dead_sources"]:
+        lines.append("**Uncompiled source files**")
+        for s in report["dead_sources"][:12]:
+            lines.append(f"- `{s}`")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -596,6 +830,7 @@ def main() -> int:
     ap.add_argument("--include-tests", action="store_true")
     ap.add_argument("--strict-cosmetic", action="store_true", help="Include cosmetic constexpr naming / long_func hits")
     ap.add_argument("--strict", action="store_true", help="Exit nonzero if any rule hit or dead golden fixture is found")
+    ap.add_argument("--check-stale-allowlists", action="store_true", default=None, help="Enforce stale allowlist checks even outside REPO_ROOT")
     ap.add_argument("--diff", dest="diff_base", help="Per-PR mode: report findings only for files changed vs <base> (still indexes whole repo for duplicates)")
     ap.add_argument("--markdown", action="store_true", help="Print GitHub PR comment markdown")
     ap.add_argument("--json", dest="json_out")
@@ -607,6 +842,7 @@ def main() -> int:
         include_tests=args.include_tests,
         strict_cosmetic=args.strict_cosmetic,
         diff_base=args.diff_base,
+        check_stale_allowlists=args.check_stale_allowlists,
     )
     scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
     if not scanned:
@@ -619,11 +855,17 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    strict_fail = (
+        sum(report["rule_counts"].values()) > 0
+        or bool(report["dead_goldens"])
+        or bool(report["dead_headers"])
+        or bool(report["dead_sources"])
+    )
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     if args.markdown:
         print(format_markdown(report))
-        return 1 if args.strict and (sum(report["rule_counts"].values()) > 0 or bool(report["dead_goldens"])) else 0
+        return 1 if args.strict and strict_fail else 0
 
     print(f"=== {report['repo'].upper()} 0-TOKEN STYLE & DUPLICATE PRE-SCAN ===")
     for sl in report["slices_order"]:
@@ -638,6 +880,14 @@ def main() -> int:
         print(f"\nDead golden JSON fixtures (0 references): {len(report['dead_goldens'])}")
         for g in report["dead_goldens"]:
             print(f"  {g}")
+    if report["dead_headers"]:
+        print(f"\nUnincluded internal headers (0 includes): {len(report['dead_headers'])}")
+        for h in report["dead_headers"]:
+            print(f"  {h}")
+    if report["dead_sources"]:
+        print(f"\nUncompiled source files (not in CMakeLists.txt): {len(report['dead_sources'])}")
+        for s in report["dead_sources"]:
+            print(f"  {s}")
 
     if report["dup_luts"]:
         print(f"\nDuplicate lookup tables / constexpr arrays: {len(report['dup_luts'])}")
@@ -656,7 +906,16 @@ def main() -> int:
     print(f"\nCross-file 7-line copy-paste pairs: {len(report['dup_blocks'])}")
     for b in report["dup_blocks"][:10]:
         print(f"  {b['pair'][0]} <-> {b['pair'][1]}")
-    if args.strict and (sum(report["rule_counts"].values()) > 0 or bool(report["dead_goldens"])):
+
+    if report.get("large_files"):
+        print(
+            f"\nLarge files (advisory only — split into <folder>/{{a,b,c}} only along clean semantic seams): "
+            f"{len(report['large_files'])}"
+        )
+        for lf in report["large_files"][:10]:
+            print(f"  {lf['file']}: {lf['loc']} LOC (>{lf['threshold']})")
+
+    if args.strict and strict_fail:
         return 1
     return 0
 

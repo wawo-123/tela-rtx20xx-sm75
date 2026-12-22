@@ -21,21 +21,6 @@ __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
 
 using tela::l2::cp_async16;
 
-template <tela::l2::Evict E>
-__device__ __forceinline__ void cp_async16_evict(std::uint32_t dst, const void* src, std::uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  if constexpr (tela::l2::k_hinted<E>) {
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "l"(pol)
-                 : "memory");
-  } else {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
-  }
-#else
-  (void)pol;
-  cp_async16(dst, src);
-#endif
-}
-
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   tela::kernels::cp_async16(dst, src, src_bytes);
 }
@@ -137,7 +122,7 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)
 
 __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
                                              std::uint32_t b1) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -153,6 +138,12 @@ __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::u
 __device__ __forceinline__ float ex2(float x) {
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
+__device__ __forceinline__ float ex2_pinned(float x) {
+  float y;
+  asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
 }
 
@@ -178,7 +169,7 @@ __device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
 }
 
 __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint16_t lo;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
   return lo;
@@ -191,7 +182,7 @@ __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
 }
 
 __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   const std::uint16_t lo = pack_e4m3x2(a, b);
   const std::uint16_t hi = pack_e4m3x2(c, d);
   return std::uint32_t(lo) | (std::uint32_t(hi) << 16);
@@ -250,7 +241,7 @@ __device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, floa
   }
 }
 
-template <bool ClampDen, bool AddMean, class ScaleFn>
+template <bool ClampDen, bool AddMean, bool CsStore = false, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
                                                    int h, int rows, int queries, int out_heads, const std::int32_t* order,
                                                    __nv_bfloat16* out, ScaleFn v_scale2, const float* v_mean = nullptr) {
@@ -276,34 +267,13 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
         y0 += vm.x;
         y1 += vm.y;
       }
-      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(y0, y1);
+      const __nv_bfloat162 packed = __floats2bfloat162_rn(y0, y1);
+      if constexpr (CsStore) {
+        tela::l2::store_u32_cs(dst + nt * 8, *reinterpret_cast<const std::uint32_t*>(&packed));
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = packed;
+      }
     }
-  }
-}
-
-__device__ __forceinline__ void accumulate_pv_fp8(const float (&p)[8][4], std::uint32_t v, int lane,
-                                                  std::uint32_t (&o16)[16][2]) {
-  std::uint32_t a[2][4];
-#pragma unroll
-  for (int kk = 0; kk < 2; ++kk) {
-    const int n = 4 * kk;
-    a[kk][0] = pack_e4m3(p[n][0], p[n][1], p[n + 1][0], p[n + 1][1]);
-    a[kk][1] = pack_e4m3(p[n][2], p[n][3], p[n + 1][2], p[n + 1][3]);
-    a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
-    a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
-  }
-  const std::uint32_t v0 = v + swizzle64(lane & 7, lane >> 3);
-  std::uint32_t b0[4], b1[4];
-  ldsm4(b0, v0);
-#pragma unroll
-  for (int np = 0; np < 8; ++np) {
-    const int nt0 = 2 * np, nt1 = nt0 + 1;
-    ldsm4(b1, v0 + std::uint32_t(nt1 * 8 * 64));
-    mma_e4m3_f16(o16[nt0], a[0], b0[0], b0[1]);
-    mma_e4m3_f16(o16[nt1], a[0], b1[0], b1[1]);
-    mma_e4m3_f16(o16[nt0], a[1], b0[2], b0[3]);
-    if (np + 1 < 8) ldsm4(b0, v0 + std::uint32_t((nt0 + 2) * 8 * 64));
-    mma_e4m3_f16(o16[nt1], a[1], b1[2], b1[3]);
   }
 }
 

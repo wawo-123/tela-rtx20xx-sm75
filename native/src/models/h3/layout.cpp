@@ -1,7 +1,10 @@
 #include "models/h3/layout.h"
 
+#include "models/h3/config.h"
+
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -129,6 +132,23 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   }
   layout.plan.reusable_begin = plan_tail;
   return layout;
+}
+
+std::vector<double> spatial_axis(int dim, int h, int w) {
+  const double ratio = dim / std::sqrt(double(h) * w);
+  const int n = dim / model::patch;
+  std::vector<double> at(n);
+  for (int i = 0; i < n; ++i) at[i] = (double(i) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0;
+  return at;
+}
+
+std::vector<double> aligned_spatial_axis(int full_dim, int full_h, int full_w, int new_dim) {
+  const double ratio = full_dim / std::sqrt(double(full_h) * full_w);
+  const int n_full = full_dim / model::patch, n_new = new_dim / model::patch;
+  std::vector<double> at(n_new);
+  for (int i = 0; i < n_new; ++i)
+    at[i] = (((double(i) + 0.5) / n_new - 0.5 / n_full) * ratio + (1.0 - ratio) / 2.0) * 32.0;
+  return at;
 }
 
 }

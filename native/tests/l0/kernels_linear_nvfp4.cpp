@@ -595,6 +595,122 @@ void test_comfy_awq_native_gemm() {
   }
 }
 
+void test_portable_nvfp4_quant_guards_and_gelu() {
+  Rng rng{9090};
+  const gpu::Facts facts = gpu::read(0);
+  const bool native_fp4 = gpu::supported(linear::Format::nvfp4, facts);
+  constexpr int rows = 17, cols = 512, n_out = 128, rank = linear::nvfp4::k_default_rank;
+  constexpr double k_c = 0.7978845608028654;
+
+  {
+    const Nvfp4Weight w(rng, n_out, cols, 0, 0.1f, false, false, rank);
+    const auto x_h = test_gpu::rand_bf16(rng, sz(rows, cols), 1.0);
+    const auto wn_h = test_gpu::rand_bf16(rng, sz(cols), 0.2, 0.8);
+    const auto sh_h = test_gpu::rand_f32(rng, sz(cols), 0.1);
+    const auto sc_h = test_gpu::rand_f32(rng, sz(cols), 0.2);
+    DeviceBuf<__nv_bfloat16> x_d(x_h), wn_d(wn_h);
+    const DeviceBuf<float> sh_d(sh_h), sc_d(sc_h);
+    const DeviceBuf<norm::Range> rng_d(std::vector<norm::Range>{{0, rows, 0}});
+    DeviceBuf<std::uint8_t> cm(linear::nvfp4::coded_bytes(linear::Input::plain, rows, cols, linear::Path::base, rank));
+    const linear::Norm norm_cfg{wn_d.ptr, 1e-6f, sh_d.ptr, sc_d.ptr, cols, rng_d.ptr, 1, std::nullopt};
+    if (!native_fp4) {
+      const std::string err = error_of([&] {
+        (void)linear::nvfp4::quantize_norm(norm_cfg, x_d.ptr, 0, rows, cols, w.dev, cm.ptr, nullptr, 0,
+                                           linear::Path::base);
+      });
+      require(err.find("norm_out") != std::string::npos,
+              "non-sm120 nvfp4::quantize_norm with rank=32 and norm_out=nullptr must throw, got: " + err);
+      std::printf("  [PASS] non-sm120 nvfp4::quantize_norm null norm_out rejected cleanly\n");
+    }
+  }
+
+  for (const linear::Path path : {linear::Path::base, linear::Path::w4a8}) {
+    for (const int hadamard : {0, 16}) {
+      const Nvfp4Weight w(rng, n_out, cols, hadamard, 0.1f, false, false, rank);
+      const auto x_h = test_gpu::rand_bf16(rng, sz(rows, cols), 1.5);
+      std::vector<__nv_bfloat16> x_gelu(x_h.size());
+      std::vector<float> x_gelu_f32(x_h.size()), x_plain_f32(x_h.size());
+      for (std::size_t i = 0; i < x_h.size(); ++i) {
+        const double v = test_gpu::scalar_f64(x_h[i]);
+        const double g = 0.5 * v * (1.0 + std::tanh(k_c * (v + 0.044715 * v * v * v)));
+        x_plain_f32[i] = static_cast<float>(v);
+        x_gelu_f32[i] = static_cast<float>(g);
+        x_gelu[i] = __float2bfloat16_rn(x_gelu_f32[i]);
+      }
+      const DeviceBuf<__nv_bfloat16> x_d(x_h), x_gelu_d(x_gelu);
+      DeviceBuf<std::uint8_t> cm_g(linear::nvfp4::coded_bytes(linear::Input::gelu_tanh, rows, cols, path, rank));
+      DeviceBuf<std::uint8_t> cm_r(linear::nvfp4::coded_bytes(linear::Input::plain, rows, cols, path, rank));
+      const linear::Coded cg = linear::nvfp4::quantize(linear::Input::gelu_tanh, x_d.ptr, rows, cols, w.dev, cm_g.ptr, 0, path);
+      const linear::Coded cr = linear::nvfp4::quantize(linear::Input::plain, x_gelu_d.ptr, rows, cols, w.dev, cm_r.ptr, 0, path);
+      DeviceBuf<float> deq_g(sz(rows, cols)), deq_r(sz(rows, cols));
+      text_encoder::detail::dequantize_nvfp4_coded_f32(cg, path, deq_g.ptr, 0);
+      text_encoder::detail::dequantize_nvfp4_coded_f32(cr, path, deq_r.ptr, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      if (path == linear::Path::base) verify_coded_nvfp4(cg, x_gelu_f32, rows, cols, hadamard == 16);
+      const auto deq_g_h = deq_g.download(), deq_r_h = deq_r.download();
+      const double q_rel = test_gpu::rel_l2(deq_g_h, deq_r_h);
+      const double plain_rel = test_gpu::rel_l2(deq_g_h, x_plain_f32);
+      const auto lt_g = test_gpu::download_vec<__nv_bfloat16>(cg.lora_t, sz(rows, rank));
+      const auto lt_r = test_gpu::download_vec<__nv_bfloat16>(cr.lora_t, sz(rows, rank));
+      const double lt_rel = test_gpu::rel_l2(lt_g, lt_r);
+      require(q_rel < 5.0e-2 && plain_rel > 0.4,
+              std::string(path_tag(path)) + " gelu_tanh activation quantization mismatch: deq_rel=" +
+                  std::to_string(q_rel) + " plain_rel=" + std::to_string(plain_rel));
+      require(lt_rel < 5.0e-3, std::string(path_tag(path)) + " gelu_tanh lora_down received pre-GeLU input");
+      std::printf("  [PASS] %-7s h=%-2d gelu_tanh r=%d -> deq_rel=%.3e lora_t_rel=%.3e\n",
+                  path_tag(path), hadamard, rank, q_rel, lt_rel);
+    }
+  }
+}
+
+void test_slice_rows_tma_bounds() {
+  Rng rng{27400};
+  const int m = 133, n_full = 512, k = 512;
+  struct SliceCase {
+    int row_begin;
+    int count;
+  };
+  for (const linear::Path path : {linear::Path::base, linear::Path::w4a8})
+    for (const int hadamard : {0, 16}) {
+      const Nvfp4Weight w(rng, n_full, k, hadamard, 0.1f, false, true, 0);
+      const auto x_bf16 = test_gpu::rand_bf16(rng, sz(m, k));
+      const auto y_full_ref = gemm_ref(path, test_gpu::to_f32(x_bf16), w, m, n_full, k, hadamard == 16);
+      const DeviceBuf<__nv_bfloat16> x_dev(x_bf16);
+      DeviceBuf<std::uint8_t> cm(linear::coded_bytes(linear::Format::nvfp4, linear::Input::plain, m, k, path));
+      const linear::Coded coded =
+          linear::quantize(linear::Format::nvfp4, path, linear::Input::plain, x_dev.ptr, m, k, cm.ptr, 0, &w.dev);
+
+      for (const SliceCase& sc : {SliceCase{384, 128}, {128, 128}, {128, 384}}) {
+        const linear::Weight w_slice = linear::slice_rows(w.dev, linear::Format::nvfp4, sc.row_begin, sc.count);
+        DeviceBuf<__nv_bfloat16> y_dev(sz(m, sc.count));
+        linear::multiply(linear::Format::nvfp4, path, coded, w_slice, y_dev.ptr, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<double> y_ref(sz(m, sc.count));
+        for (int r = 0; r < m; ++r)
+          for (int c = 0; c < sc.count; ++c)
+            y_ref[sz(r, sc.count) + sz(c)] = y_full_ref[sz(r, n_full) + sz(sc.row_begin + c)];
+        const double rel = test_gpu::rel_l2(y_dev.download(), y_ref, true);
+        std::printf("  [%-7s h=%-2d slice %3d+%3d] m=%-3d k=%-3d rel_l2=%.3e\n", path_tag(path), hadamard,
+                    sc.row_begin, sc.count, m, k, rel);
+        require(rel < 5.0e-3, std::string(path_tag(path)) + " slice_rows(" + std::to_string(sc.row_begin) + "," +
+                                  std::to_string(sc.count) + ") mismatch: rel_l2=" + std::to_string(rel));
+      }
+
+      const linear::Weight w_swi = linear::slice_rows(w.dev, linear::Format::nvfp4, 256, 256);
+      DeviceBuf<__nv_bfloat16> y_swi(sz(m, 128));
+      linear::multiply_swiglu(linear::Format::nvfp4, path, coded, w_swi, y_swi.ptr, 0);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      std::vector<__nv_bfloat16> full_tail_bf16(sz(m, 256));
+      for (int r = 0; r < m; ++r)
+        for (int c = 0; c < 256; ++c)
+          full_tail_bf16[sz(r, 256) + sz(c)] = __float2bfloat16_rn(static_cast<float>(y_full_ref[sz(r, n_full) + sz(256 + c)]));
+      const double rel_swi = test_gpu::rel_l2(y_swi.download(), test_gpu::swiglu_host(full_tail_bf16.data(), m, 128), true);
+      std::printf("  [%-7s h=%-2d slice SwiGLU ] m=%-3d k=%-3d rel_l2=%.3e\n", path_tag(path), hadamard, m, k, rel_swi);
+      require(rel_swi < 5.0e-3, std::string(path_tag(path)) + " slice_rows DualSwiGLU mismatch: rel_l2=" + std::to_string(rel_swi));
+    }
+}
+
 void run_bench() {
   constexpr int r32 = linear::nvfp4::k_default_rank;
   struct Shape {
@@ -645,6 +761,7 @@ void run_bench() {
 
 int main(int argc, char** argv) {
   return test_gpu::run("kernels_linear_nvfp4", [&] {
+    test_portable_nvfp4_quant_guards_and_gelu();
     const gpu::Facts facts = gpu::read(0);
     if (!gpu::supported(linear::Format::nvfp4, facts))
       throw check::Skip{"requires Blackwell sm_120/sm_121, got sm_" + std::to_string(facts.cc)};
@@ -661,6 +778,7 @@ int main(int argc, char** argv) {
     test_svd_rank32_gemm();
     test_hsvd_calibration_r32();
     test_comfy_awq_native_gemm();
+    test_slice_rows_tma_bounds();
     if (bench) run_bench();
   });
 }

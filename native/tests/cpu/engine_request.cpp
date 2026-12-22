@@ -1,11 +1,15 @@
 #include "check.h"
 #include "core/safetensors.h"
+#include "engine/options.h"
+#include "models/h3/options.h"
+#include "models/h3/pipeline.h"
 #include "models/h3/request.h"
 #include "models/h3/stages.h"
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -82,6 +86,26 @@ int main() {
     check::ScratchDir scratch("engine_request");
     const fs::path written_file = scratch.dir / "request.safetensors";
     {
+      const engine::OptionDef* def = engine::find_option("save-request", &models::h3::family());
+      check::require(def != nullptr && def->kind == engine::OptionKind::host_path &&
+                         def->http == engine::HttpPolicy::deny,
+                     "save-request must be registered as host_path with HttpPolicy::deny");
+      const std::string_view p_ok[] = {"save-request=/tmp/golden_req.safetensors"};
+      const model::Options parsed = model::parse(engine::parse(p_ok));
+      check::require(parsed.save_request == fs::path("/tmp/golden_req.safetensors"),
+                     "save-request forwards through engine::parse -> model::parse");
+      const std::string_view p_clear[] = {"save-request=/tmp/a.safetensors", "save-request=off"};
+      check::require(model::parse(engine::parse(p_clear)).save_request.empty(),
+                     "save-request=off clears save_request");
+      const std::string_view p_none[] = {"save-request=/tmp/a.safetensors", "save-request=none"};
+      check::require(model::parse(engine::parse(p_none)).save_request.empty(),
+                     "save-request=none clears save_request");
+      const std::string_view p_bad_ext[] = {"save-request=/tmp/not_st.bin"};
+      check::require(check::error_of([&] { (void)model::parse(engine::parse(p_bad_ext)); }).find(".safetensors") !=
+                         std::string::npos,
+                     "save-request rejects non-.safetensors paths");
+    }
+    {
       constexpr int k_text = 12, k_w = 128, k_h = 128, k_lh = 8, k_lw = 8, k_f = 5;
       engine::PackSettings fl_s;
       fl_s.knots = {1.f, 0.5f, 0.f};
@@ -91,6 +115,8 @@ int main() {
       engine::Encoded enc;
       enc.prompt.tags.assign(k_text, 1);
       enc.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+      for (std::size_t i = 0; i < enc.prompt.states.size(); ++i)
+        enc.prompt.states[i] = __float2bfloat16_rn(float(int(i % 251) - 125) * 0.015625f);
       std::vector<float> z0(std::size_t(24) * k_lh * k_lw, 0.25f), z1(std::size_t(24) * k_lh * k_lw, -0.5f);
       for (const std::vector<engine::Keyframe>& kfs :
            {std::vector<engine::Keyframe>{{0, z0, 1, k_lh, k_lw}},
@@ -99,8 +125,12 @@ int main() {
         enc.keyframes = kfs;
         const model::Request fl_req = engine::pack(enc, fl_in, fl_s);
         engine::request::write(fl_req, written_file);
+        const Safetensors dumped(written_file);
+        check::require(dumped.at("text").dtype == Dtype::bf16 &&
+                           dumped.at("text").shape == std::vector<std::int64_t>{k_text, model::text_dim},
+                       "request::write preserves BF16 text tensor shape and dtype");
         check::require(same(engine::request::read(written_file), fl_req),
-                       "FL2VA request with Kind::cond round-trips bit-for-bit");
+                       "FL2VA request with Kind::cond and non-zero BF16 text round-trips bit-for-bit");
       }
       fl_s.keyframe_until = 0.9f;
       enc.keyframes = {{0, z0, 1, k_lh, k_lw}};
@@ -169,15 +199,62 @@ int main() {
       check::require(same(controlled_back, controlled) && controlled_back.control_latent == controlled.control_latent &&
                          controlled_back.control == controlled.control,
                      "control_latent and its schedule round-trip");
+      model::Request guided = syn_req;
+      guided.guidance.mode = model::CfgMode::apg;
+      guided.guidance.apg_eta = 0.5f;
+      guided.guidance.apg_norm_threshold = 3.f;
+      guided.guidance.apg_momentum = -0.25f;
+      guided.guidance.tcfg = true;
+      guided.guidance.cfg_norm_strength = 0.8f;
+      guided.guidance.cfg_norm_pre = true;
+      guided.guidance.slg_block_mask = (1ULL << 0) | (1ULL << 25) | (1ULL << 31) | (1ULL << 49);
+      guided.guidance.slg_scale = 2.5f;
+      guided.guidance.slg_start = 0.05f;
+      guided.guidance.slg_end = 0.25f;
+      guided.guidance.slg_rescale = 0.6f;
+      engine::request::write(guided, written_file);
+      const model::GuidanceConfig guided_back = engine::request::read(written_file).guidance;
+      check::require(guided_back == guided.guidance,
+                     "the composable guidance stack round-trips through the packed request");
+      check::require(guided_back.slg_block_mask == guided.guidance.slg_block_mask,
+                     "every SLG block bit survives the packed request (0, 25, 31, 49)");
+
       model::Request short_control = controlled;
       short_control.control_latent.pop_back();
       check::require(check::error_of([&] { engine::request::write(short_control, written_file); }).find("control_latent") !=
                          std::string::npos,
                      "a control_latent that does not match the video latent is rejected");
 
+      {
+        engine::Encoded kf_enc = syn_enc;
+        engine::PackSettings kf_s = syn_s;
+        kf_s.keyframe_until = 0.5f;
+        engine::Keyframe kf{};
+        kf.frame_index = 0;
+        kf.t = engine::latent_frames(5);
+        kf.h = syn_g.height / 16;
+        kf.w = syn_g.width / 16;
+        kf.latent.assign(std::size_t(24) * kf.t * kf.h * kf.w, 0.2f);
+        kf.audio_t = 8;
+        kf.audio_latent.assign(std::size_t(64) * 8, 0.15f);
+        kf_enc.keyframes = {kf};
+        const model::Request kf_req = engine::pack(kf_enc, syn_in, kf_s);
+        check::require(kf_req.cond_audio_no_kf_rows == 16, "packed cond_audio_no_kf_rows == 2 * audio_t");
+        const fs::path kf_file = scratch.dir / "kf_audio_roundtrip.safetensors";
+        engine::request::write(kf_req, kf_file);
+        const model::Request kf_back = engine::request::read(kf_file);
+        check::require(kf_back.cond_audio_no_kf_rows == kf_req.cond_audio_no_kf_rows && same(kf_back, kf_req),
+                       "cond_audio_no_kf_rows round-trips cleanly");
+        model::Request bad_kf_a = kf_req;
+        bad_kf_a.cond_audio_no_kf_rows += 2;
+        check::require(check::error_of([&] { engine::request::write(bad_kf_a, kf_file); }).find("cond_audio_no_kf_rows") !=
+                           std::string::npos,
+                       "mismatched cond_audio_no_kf_rows is rejected");
+      }
+
       const Safetensors original(base_file);
       for (const std::string& name : original.names()) {
-        if (name == "mask_video" || name == "mask_audio") continue;
+        if (name == "mask_video" || name == "mask_audio" || name == "guidance" || name == "guidance_slg_mask") continue;
         write_variant(original, written_file, name);
         const std::string message = error_after_path(written_file).substr(written_file.string().size());
         check::require(message.find(name) != std::string::npos,
@@ -195,6 +272,39 @@ int main() {
                                  four.size() * sizeof(float)});
         expect_read_error(written_file, std::string("4 noises in ") + name, {name, "has 4 noises", "needs 5"});
       }
+
+      std::vector<float> short_guidance(11, 0.f);
+      write_variant(original, written_file, "guidance",
+                    TensorView{Dtype::f32, {11}, reinterpret_cast<const std::byte*>(short_guidance.data()),
+                               11 * sizeof(float)});
+      expect_read_error(written_file, "an 11-float guidance block", {"guidance", "expected [12]"});
+
+      std::vector<float> nan_guidance(12, 0.f);
+      nan_guidance[2] = std::numeric_limits<float>::quiet_NaN();
+      write_variant(original, written_file, "guidance",
+                    TensorView{Dtype::f32, {12}, reinterpret_cast<const std::byte*>(nan_guidance.data()),
+                               12 * sizeof(float)});
+      expect_read_error(written_file, "a NaN guidance field", {"guidance", "non-finite"});
+
+      for (const float bad_mode : {1e20f, 1.5f}) {
+        std::vector<float> bad_guidance(12, 0.f);
+        bad_guidance[0] = bad_mode;
+        write_variant(original, written_file, "guidance",
+                      TensorView{Dtype::f32, {12}, reinterpret_cast<const std::byte*>(bad_guidance.data()),
+                                 12 * sizeof(float)});
+        expect_read_error(written_file, "an invalid CfgMode guidance field", {"guidance", "CfgMode"});
+      }
+
+      const std::int64_t past_last_block = std::int64_t(1) << model::block_count;
+      write_variant(original, written_file, "guidance_slg_mask",
+                    TensorView{Dtype::i64, {}, reinterpret_cast<const std::byte*>(&past_last_block), sizeof(std::int64_t)});
+      expect_read_error(written_file, "an SLG mask past the last block", {"guidance_slg_mask", "past"});
+
+      model::Request bad_mask = syn_req;
+      bad_mask.guidance.slg_block_mask = std::uint64_t(1) << model::block_count;
+      check::require(check::error_of([&] { engine::request::write(bad_mask, written_file); }).find("slg_block_mask") !=
+                         std::string::npos,
+                     "writing an SLG mask past the last block is rejected");
       std::vector<float> sigmas = syn_req.sigmas;
       sigmas.push_back(0.f);
       write_variant(original, written_file, "sigmas",

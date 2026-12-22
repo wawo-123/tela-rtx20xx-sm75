@@ -1,6 +1,7 @@
 #include "gpu/profile.h"
 
 #include "core/check.h"
+#include "core/os.h"
 #include "core/parse.h"
 
 #include <stdexcept>
@@ -45,6 +46,7 @@ std::string name(const Precision& p) {
 }
 
 Facts read(int device) {
+  if (!os::has_cuda_driver()) throw std::runtime_error("gpu::read: no CUDA driver");
   cudaDeviceProp props{};
   CUDA_CHECK(cudaGetDeviceProperties(&props, device));
   Facts facts;
@@ -62,12 +64,14 @@ Facts read(int device) {
 }
 
 std::string device_name(int device) {
+  if (!os::has_cuda_driver()) throw std::runtime_error("gpu::device_name: no CUDA driver");
   cudaDeviceProp props{};
   CUDA_CHECK(cudaGetDeviceProperties(&props, device));
   return parse::clean_gpu_name(props.name);
 }
 
 bool has_fp4_device(int device) noexcept {
+  if (!os::has_cuda_driver()) return false;
   cudaDeviceProp prop{};
   if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -85,8 +89,11 @@ double dram_peak_gbps(int mem_clock_khz, int bus_bits, bool is_integrated) noexc
 attn::Device device(const Facts& facts) { return {.sms = facts.sms, .smem_per_sm = facts.smem_per_sm, .l2 = facts.l2}; }
 
 Profile pick(const Facts& facts, const Overrides& overrides) {
-  const bool tested = facts.cc == 86 || facts.cc == 89 || facts.has_fp4;
-  Profile profile{.facts = facts, .support = tested ? Support::tested : Support::untested};
+  // sm_75: Tesla T4 / RTX 20xx e2e + Spark verified on #365 after the #361 SMEM fit.
+  const bool tested = facts.cc == 75 || facts.cc == 86 || facts.cc == 89 || facts.has_fp4;
+  const bool unsupported = facts.cc == 80 || facts.cc < 75;
+  const Support support = tested ? Support::tested : (unsupported ? Support::unsupported : Support::untested);
+  Profile profile{.facts = facts, .support = support};
   Precision& p = profile.precision;
   p.weights = choose("weights", overrides.weights, linear::Format::int8, facts);
   const linear::Path default_linear = p.weights == linear::Format::int4 ? linear::Path::w4a8 : linear::Path::base;

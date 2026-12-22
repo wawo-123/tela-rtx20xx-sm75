@@ -10,8 +10,19 @@
 #include <cstdint>
 #include <type_traits>
 
+#ifndef TELA_GRID_CONSTANT
+#if defined(__CUDACC__) && !defined(__clang__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 7)) && \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+#define TELA_GRID_CONSTANT const __grid_constant__
+#else
+#define TELA_GRID_CONSTANT const
+#endif
+#endif
+
 namespace tela::kernels {
 
+#if defined(__CUDACC__)
 __host__ __device__ __forceinline__ bool is_aligned8(const void* p) noexcept {
   return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
 }
@@ -52,6 +63,7 @@ struct FastDiv {
     r = n - q * d;
   }
 };
+#endif
 
 template <class Fn>
 inline void dispatch_bool(bool flag, Fn&& fn) {
@@ -84,12 +96,12 @@ inline int configure_smem(int dyn_bytes) {
 template <cudaDeviceAttr Attr>
 inline int device_attr(int dev = -1) {
   static std::array<std::atomic<int>, 64> cache{};
-  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   if (dev >= 0 && dev < 64) {
     if (const int hit = cache[dev].load(std::memory_order_acquire)) return hit - 1;
   }
   int val = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&val, Attr, dev));
+  if (cudaDeviceGetAttribute(&val, Attr, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   if (dev >= 0 && dev < 64) cache[dev].store(val + 1, std::memory_order_release);
   return val;
 }
@@ -106,8 +118,10 @@ inline std::size_t device_l2_bytes(int dev = -1) {
 }
 
 inline int device_cc(int dev = -1) {
-  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
-  return device_attr<cudaDevAttrComputeCapabilityMajor>(dev) * 10 + device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
+  const int major = device_attr<cudaDevAttrComputeCapabilityMajor>(dev);
+  if (major <= 0) return 0;
+  return major * 10 + device_attr<cudaDevAttrComputeCapabilityMinor>(dev);
 }
 
 inline bool device_has_fp8(int dev = -1) { return device_cc(dev) >= 89; }

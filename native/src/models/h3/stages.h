@@ -71,10 +71,24 @@ struct Sound {
   std::vector<AudioTrack> standalone_refs;
   AudioTrack target;
 };
+enum class AnchorMode : std::uint8_t { cond, mask };
+
+struct GuideClipSpec {
+  std::filesystem::path path;
+  int max_frames = 0;
+  int frame_index = 0;
+  bool include_audio = true;
+  AnchorMode mode = AnchorMode::mask;
+  bool operator==(const GuideClipSpec&) const = default;
+};
+
 struct Keyframe {
   int frame_index = 0;
   std::vector<float> latent;
   int t = 1, h = 0, w = 0;
+  std::vector<float> audio_latent;
+  int audio_t = 0;
+  bool is_mask_bridge = false;
 };
 struct KeyframeInputs {
   tela_picture first{};
@@ -88,8 +102,10 @@ struct KeyframeInputs {
 };
 struct Canvas {
   std::vector<float> latent;
+  std::vector<float> init_latent;
   std::vector<float> mask;
   std::vector<float> audio_latent;
+  std::vector<float> audio_state;
   int t = 0, h = 0, w = 0;
   int audio_t = 0;
   bool empty() const noexcept { return latent.empty(); }
@@ -112,7 +128,6 @@ struct Encoded {
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none, locked_latent };
-enum class DiffDiffusion : std::uint8_t { auto_, on, off };
 enum class WindowBlendMode : std::uint8_t { auto_, average, pin, warmup };
 
 struct WindowBlend {
@@ -131,7 +146,7 @@ struct AudioWindow {
 };
 
 constexpr bool is_partial_audio_lock(AudioMode mode, AudioWindow window) noexcept {
-  return mode == AudioMode::forced && window.active();
+  return (mode == AudioMode::forced || mode == AudioMode::locked_latent) && window.active();
 }
 
 constexpr bool needs_audio_decode(AudioMode mode, AudioWindow window) noexcept {
@@ -145,7 +160,12 @@ struct PackSettings {
   double megapixels = 0.92;
   double guide_megapixels = 0.23;
   bool has_explicit_guide_megapixels = false;
+  bool has_explicit_megapixels = false;
+  // First --extend clip WxH
+  // 0 = not probed yet
+  int extend_width = 0, extend_height = 0;
   std::optional<double> sheet_megapixels;
+  int sheet_short_edge = 0;
   float visual_aug = 0.999f, audio_aug = 1.f;
   AudioMode audio_mode = AudioMode::forced;
   AudioWindow audio_window{};
@@ -159,6 +179,8 @@ struct PackSettings {
   int resume_step = 0;
   DiffDiffusion diff_diffusion = DiffDiffusion::auto_;
   bool is_facefix = false;
+  bool is_lock_video = false;
+  model::GuidanceConfig guidance;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {
@@ -201,8 +223,10 @@ struct Geometry {
   std::vector<SheetGeometry> sheets;
   bool has_first_frame = false;
   bool has_last_frame = false;
+  bool extend_canvas_inherited = false;
   bool is_remake = false;
   AudioMode audio_mode = AudioMode::forced;
+  AudioWindow audio_window{};
   int visual_refmod_count = 0;
   std::vector<int> pins;
   std::vector<int> pinned_sheets;
@@ -253,17 +277,22 @@ struct Geometry {
 
 std::vector<tela_picture> input_sheets(const tela_inputs& inputs);
 std::vector<tela_video> input_guides(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                     bool guide0_prompt_only = false);
+                                     bool guide0_prompt_only = false, AudioWindow audio_window = {});
 std::vector<tela_audio_ref> input_audios(const tela_inputs& inputs);
 std::vector<tela_audio_ref> standalone_audios(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                              bool guide0_prompt_only = false);
+                                              bool guide0_prompt_only = false, AudioWindow audio_window = {});
 tela_audio_ref forced_audio_source(const tela_inputs& inputs, AudioMode audio_mode = AudioMode::forced,
-                                   bool guide0_prompt_only = false);
+                                   bool guide0_prompt_only = false, AudioWindow audio_window = {});
 void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explicit_audio_mode,
                           std::vector<float>& canvas_audio_buf, inpaint::CanvasMedia& canvas, int canvas_frames,
                           bool has_canvas_audio_latent = false);
 
 Geometry geometry(const tela_inputs& inputs, const PackSettings& settings, const KeyframeInputs* keyframes = nullptr);
+// --extend may inherit WxH
+// without an explicit --size/--canvas
+inline bool extend_geometry_is_inherited(const PackSettings& settings) {
+  return settings.extend_width > 0 && settings.extend_height > 0 && !settings.has_explicit_megapixels;
+}
 
 std::pair<int, int> size_short_edge(int width, int height, int low, int high);
 
@@ -303,6 +332,8 @@ struct CodecPaths {
   std::size_t peer_host_need_bytes = 0;
   std::filesystem::path spill_dir;
   std::filesystem::path prompt_dir;
+  bool is_oneshot = false;
+  bool is_image_model = false;
 };
 
 enum class Stage : std::uint8_t { video_dec, image_dec, audio_dec };
@@ -337,7 +368,8 @@ class Codecs {
   Codecs(const Codecs&) = delete;
   Codecs& operator=(const Codecs&) = delete;
 
-  void configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes = 0);
+  void configure(std::size_t vram_budget, bool is_preload_codecs, std::size_t peer_host_need_bytes = 0,
+                 bool is_oneshot = false);
   void set_peer_host_need(std::size_t peer_host_need_bytes) noexcept;
   static bool host_fits_codecs(const CodecPaths& paths) noexcept;
   bool has_resident_text() const noexcept;
@@ -352,6 +384,10 @@ class Codecs {
   void clear_prep();
   void finish_encode();
   void finish_decode();
+  std::optional<Prompt> try_load_cached_prompt(const tela_inputs& inputs, const Geometry& geometry,
+                                               const GazeSet* gazes = nullptr, bool capture_saliency = false,
+                                               std::string_view picture_label = "<Picture %d>: ",
+                                               const KeyframeInputs* keyframes = nullptr, int window_index = -1) const;
   Prompt encode_prompt(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream,
                        bool use_prefix_cache = true, const GazeSet* gazes = nullptr, bool capture_saliency = false,
                        std::string_view picture_label = "<Picture %d>: ",
@@ -366,15 +402,18 @@ class Codecs {
   Sound encode_sound(const tela_inputs& inputs, const Geometry& geometry, Arena& arena, cudaStream_t stream);
   std::pair<std::vector<float>, int> encode_audio_ref(const float* pcm, int samples, int channels, int rate,
                                                       Arena& arena, cudaStream_t stream);
+  std::vector<float> encode_audio_ref_aligned(const float* pcm, int samples, int channels, int rate, int want_steps,
+                                              Arena& arena, cudaStream_t stream);
 
   std::size_t encode_scratch_bytes(const Geometry& geometry, bool need_prompt, bool need_sheet, bool need_guide,
                                    bool need_sound, bool need_keyframes = false) const;
   [[nodiscard]] PrefetchGuard prefetch(std::span<const Stage> stages, int threads = 4) const;
   std::size_t decode_scratch_bytes(int t, int h, int w, int audio_t = 0, AudioMode audio_mode = AudioMode::forced,
-                                   AudioWindow audio_window = {}) const;
+                                   AudioWindow audio_window = {}, bool lock_video = false) const;
   Decoded decode(const model::Result& result, const model::Request& request, const tela_inputs& inputs,
                  const Geometry& geometry, Arena& arena, cudaStream_t stream,
-                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {}) const;
+                 AudioMode audio_mode = AudioMode::forced, AudioWindow audio_window = {},
+                 bool lock_video = false) const;
 
  private:
   friend class PrefetchGuard;

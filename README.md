@@ -11,15 +11,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Pre-built Windows Binary</b></a> ·
+  <a href="https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.5.26-rtx20xx-sm75"><b>📦 Pre-built Windows Binary (v0.5.26)</b></a> ·
+  <a href="docs/RTX20XX_FIELD_GUIDE_ZH.md"><b>📘 6GB Field Guide (ZH)</b></a> ·
   <a href="#supported-gpus"><b>🖥️ Supported GPUs</b></a> ·
   <a href="#real-world-benchmarks-rtx-2060-6gb-minimum-spec"><b>⚡ Benchmarks</b></a> ·
   <a href="#speed-maximization-playbook-how-to-get-maximum-performance"><b>🚀 Speed Guide</b></a> ·
-  <a href="#summary-of-modifications"><b>🔧 Modifications</b></a> ·
   <a href="#upstream--credits"><b>🙏 Upstream &amp; Credits</b></a>
 </p>
 
-> **Upstream Attribution**: This repository is a community Turing (`sm_75`) port and low-VRAM optimization fork of **[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)** (`v0.4.27`). It retains the original [LICENSE](LICENSE) (`Sfumato Source-Available Community License v1.0`) and preserves the untouched upstream documentation in [README_UPSTREAM.md](README_UPSTREAM.md).
+> **Upstream Attribution**: This repository is synced to **[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) `v0.5.26`** (including our upstreamed Turing `sm_75` roofline optimizations [PR #343](https://github.com/sfumato-ai/tela/pull/343) and the 8.5× Windows pinned-RAM fix [Issue #351](https://github.com/sfumato-ai/tela/issues/351) / [PR #357](https://github.com/sfumato-ai/tela/pull/357)), providing pre-built `sm_75` Windows binaries, helper scripts, and a practical 6 GB VRAM field guide. It retains the original [LICENSE](LICENSE) and upstream documentation in [README_UPSTREAM.md](README_UPSTREAM.md).
 
 ---
 
@@ -43,7 +43,8 @@ Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—
 
 | GPU Model | VRAM | Supported? | Expected DiT Residency & Notes |
 | :--- | :---: | :---: | :--- |
-| **RTX 2060** (Desktop / 80W Laptop) | 6 GB | ✅ **Verified** | `20/50` still · `16/50` folded video |
+| **RTX 2060** (Desktop / 80W Laptop) | 6 GB | ✅ **Verified** | `20/50` still · `16/50` folded video · native up to `1920×2880` |
+| **NVIDIA CMP 40HX** (Unlocked Tensor Core / PCIe / ReBAR) | 8 GB | ✅ **Community Verified** | Verified by `@cosmos4343` in [Issue #1](https://github.com/wawo-123/tela-rtx20xx-sm75/issues/1) (8 GB VRAM + 48 GB RAM) |
 | **RTX 2060 Super / RTX 2070 / 2070 Super / RTX 2080 / 2080 Super** | 8 GB | ✅ **Yes** | `~25–30/50` resident — significantly less PCIe streaming |
 | **RTX 2080 Ti / RTX 2060 12GB** | 11–12 GB | ✅ **Yes** | `~32–36/50` resident — minimal streaming overhead |
 | **Tesla T4 / Quadro RTX 5000 / 6000 / 8000 / Titan RTX** | 16–24 GB | ✅ **Yes** | **`50/50` full VRAM residency** — zero weight streaming! |
@@ -68,13 +69,18 @@ Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—
 
 > Measured on an **80W Laptop RTX 2060 6GB** + Intel Core i5-10400 + 32GB Dual-Channel DDR4 + SATA SSD (540 MB/s). Desktop RTX 2060 (160W), 2070, 2080, 2080 Ti, and Tesla T4 will run significantly faster.
 
-### 1. Still Image (`1024×1024`, 6-step PDD + Ostris 2D Image VAE)
+### 1. Still Image & Upscaling (`v0.5.20` – `v0.5.26`, Ostris 2D Image VAE)
 | Mode | Total Time | Breakdown |
 | :--- | :---: | :--- |
 | Baseline unoptimized (USB 2.0 HDD + `text=int8` cold CLI) | 978 s (~16.3 min) | Load 317 s + Encode 633 s + DiT/VAE 24 s |
-| **Persistent Server (`tela serve`) — Brand-new prompt** | **41.0 s** (**23.8× faster**) | Encode 28.4 s (SATA 538 MB/s) + DiT 9.9 s + VAE 0.4 s |
-| **Persistent Server (`tela serve`) — Seed reroll (disk cache hit)** | **12.1 s** (**~80× faster**) | Encode 0.0 s + DiT 9.9 s + VAE 0.4 s |
-| Cold CLI (includes 11.8 GB DiT load) | **~76 s** | Load 35.6 s + Render 41.0 s |
+| **Persistent Server — 1K (`1024×1024`, 6 steps, cached)** | **11.5 s** (**~85× faster**) | Encode 0.0 s + DiT **8.9 s** + VAE 0.4 s |
+| **Persistent Server — 2K (`2048×1152`, 6 steps, cached)** | **22.4 s** | Encode 0.0 s + DiT **19.4 s** + VAE 3.0 s |
+| **Persistent Server — 2K (`2048×1152`, 6 steps, new prompt)** | **52–57 s** | Encode ~30 s (SATA SSD) + DiT 19.4 s + VAE 3.0 s |
+| High-Detail CLI (`1024×1536`, `--steps 12`) | **~1–2 min** | Noticeably sharper than 6-step distilled |
+| Native 5.5 MP CLI (`1920×2880`, `--steps 12`) | **~4–5 min** | Streaming-bound on 6 GB → high-res is high value |
+| Native Upscaler (`--upscaler seedvr2:x2`, `1920×2880 → 3840×5760`) | **~2.5–3 min** | `--vram-budget 3gb`; `v0.5.26` adds O(1)-RAM RelayVSR |
+
+> 💡 For practical 6 GB tips (12-step sharpness, face pixel sizing, multi-crop `refmod`, SeedVR2 face-preserving compositing, FL2VA first-frame anchoring & audio gain, PowerShell/Windows gotchas), see **[docs/RTX20XX_FIELD_GUIDE_ZH.md](docs/RTX20XX_FIELD_GUIDE_ZH.md)**.
 
 ### 2. Synchronized Video + 32 kHz Stereo Audio (`640×384`, 24 fps, 124 frames = 5.2 s)
 | Mode | DiT (6 steps) | VAE Decode | 5.2s Render Total | Resident Blocks |
@@ -88,7 +94,7 @@ Any **Turing (`sm_75`) GPU with Tensor Cores and ≥ 6 GB VRAM** is supported—
 
 ## Pre-built Windows Quickstart (No Compilation Required)
 
-1. Download `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` from **[GitHub Releases](https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** and extract it.
+1. Download `tela-v0.5.26-rtx20xx-sm75-win64-cuda12.8.zip` from **[GitHub Releases](https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.5.26-rtx20xx-sm75)** and extract it.
 2. Ensure prerequisites are installed and on `PATH`:
    - NVIDIA Driver supporting CUDA 12.x + **CUDA 12.x Runtime** (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`);
    - **Visual C++ 2022 Redistributable (x64)**;
@@ -138,7 +144,7 @@ Every brand-new prompt streams the **14.9 GB** `text=int4` cache from `TELA_CACH
     --format int4 ^
     -o minimax-h3-fl2va-pika6step-int4.safetensors
   ```
-- Run with `--lora none --spark on --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` to reclaim 1.9 GB VRAM and cut 5.2s video DiT from 146 s to **93 s**.
+- Run with `--lora none --spark off --sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0` to reclaim 1.9 GB VRAM and cut 5.2s video DiT from 146 s to **93 s**. *(Note: keep `--spark off` on Turing `sm_75`, as Spark reblock exceeds Turing's 64 KB opt-in shared memory limit; explicit `--checkpoint` skips preset defaults so pass `--sampler lcm`.)*
 
 ### 5. [Eliminate PCIe Slowdowns] Keep ≥ 20 GB Free RAM & Trim Desktop VRAM
 - Close heavy background browsers/chat apps before rendering video so `[tela:perf:warn] heap_host_pageable(x1: low_host_ram)` disappears and CUDA uses pinned DMA streaming;
@@ -195,7 +201,7 @@ cmake --install build_sm75 --prefix dist
 Full credit goes to the upstream authors and open-weight model teams:
 
 - **Development & Optimization Tooling**: All Turing (`sm_75`) porting, black-image overflow debugging, `text=int4` streaming / disk prompt caching, offline LoRA folding, and system tuning for `tela` were performed using **Neon on the Antigravity platform**.
-- **Core Upstream Engine**: [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) (`v0.4.27`) — original bare-metal C++20/CUDA MiniMax-H3 engine (original documentation preserved in [README_UPSTREAM.md](README_UPSTREAM.md))
+- **Core Upstream Engine**: [`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) (synced to `v0.5.26`) — original bare-metal C++20/CUDA MiniMax-H3 engine (original documentation preserved in [README_UPSTREAM.md](README_UPSTREAM.md))
 - **Base Model**: [`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
 - **INT4 Quantized Weights**: [`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)
 - **INT8 Base Checkpoints, Ostris 2D Image VAE, Pika Flex 6-Step LoRA & Qwen3-VL Encoder**: [`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) · [`Comfy-Org/MiniMax-H3-Image`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)

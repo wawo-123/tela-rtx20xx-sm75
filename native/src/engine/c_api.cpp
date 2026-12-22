@@ -114,4 +114,31 @@ int tela_get_audio_latent(const tela_engine* engine, const float** data, size_t*
   return 0;
 }
 
+int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int* frame_count,
+                            int* width, int* height, float* fps) {
+  if (!engine || !rgb) {
+    return guarded(open_error, [] { throw std::runtime_error("tela_get_preview_frames: engine and rgb must not be NULL"); });
+  }
+  const tela::engine::PreviewFramesView view = engine->pipeline ? engine->pipeline->preview_frames() : tela::engine::PreviewFramesView{};
+  *rgb = view.rgb;
+  if (frame_count) *frame_count = view.frame_count;
+  if (width) *width = view.width;
+  if (height) *height = view.height;
+  if (fps) *fps = view.fps;
+  return 0;
+}
+
+int tela_get_progress_pass(const tela_engine* engine, int* pass_index, int* pass_count,
+                           double* band_start, double* band_end) {
+  if (!engine) {
+    return guarded(open_error, [] { throw std::runtime_error("tela_get_progress_pass: engine must not be NULL"); });
+  }
+  const tela::engine::ProgressBand band = engine->progress_bands.current();
+  if (pass_index) *pass_index = band.index;
+  if (pass_count) *pass_count = band.count;
+  if (band_start) *band_start = band.start;
+  if (band_end) *band_end = band.end;
+  return 0;
+}
+
 }

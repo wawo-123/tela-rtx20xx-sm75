@@ -10,15 +10,15 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75"><b>📦 Windows 免编译绿色版下载</b></a> ·
+  <a href="https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.5.26-rtx20xx-sm75"><b>📦 Windows 免编译绿色版下载 (v0.5.26)</b></a> ·
+  <a href="docs/RTX20XX_FIELD_GUIDE_ZH.md"><b>📘 6GB 实战与踩坑指南</b></a> ·
   <a href="#支持的显卡清单-supported-gpus"><b>🖥️ 支持显卡</b></a> ·
   <a href="#实测性能数据-rtx-2060-6gb-最低门槛"><b>⚡ 实测速度</b></a> ·
   <a href="#如何把生图和生视频速度拉到最快终极提速指南"><b>🚀 终极提速指南</b></a> ·
-  <a href="#本仓库核心改动与技术原理"><b>🔧 核心改动</b></a> ·
   <a href="#参考与致谢仓库-upstream--credits"><b>🙏 参考仓库</b></a>
 </p>
 
-> **上游参考声明（Upstream Attribution）**：本项目基于开源社区引擎 **[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)**（`v0.4.27`）进行深度二次开发与 Turing `sm_75` 架构移植。完整保留上游原版协议 [LICENSE](LICENSE)（`Sfumato Source-Available Community License v1.0`）与上游原版文档 [README_UPSTREAM.md](README_UPSTREAM.md)。
+> **上游同步与归属声明（Upstream Attribution）**：本项目已同步至 **[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela) `v0.5.26`**，完整包含我们已合入上游的 Turing `sm_75` 算子加速（[PR #343](https://github.com/sfumato-ai/tela/pull/343)）与 Windows 锁页内存 8.5× 提速修复（[Issue #351](https://github.com/sfumato-ai/tela/issues/351) / [PR #357](https://github.com/sfumato-ai/tela/pull/357)），并附带 RTX 20 系列 Windows 免编译预编译包与 6GB 实战避坑指南。完整保留上游原版协议 [LICENSE](LICENSE) 与原版文档 [README_UPSTREAM.md](README_UPSTREAM.md)。
 
 ---
 
@@ -41,7 +41,8 @@
 
 | 显卡型号 | 显存 | 是否支持 | DiT 常驻层数与表现说明 |
 | :--- | :---: | :---: | :--- |
-| **RTX 2060**（桌面版 / 80W 笔记本） | 6 GB | ✅ **已实测通过** | 生图 `20/50` 层常驻 · 融合视频 `16/50` 层常驻 |
+| **RTX 2060**（桌面版 / 80W 笔记本） | 6 GB | ✅ **已实测通过** | 生图 `20/50` 层常驻 · 融合视频 `16/50` 层常驻 · 原生上限约 `1920×2880` |
+| **NVIDIA CMP 40HX**（解锁 Tensor Core / PCIe / ReBAR） | 8 GB | ✅ **社区实测通过** | 由 `@cosmos4343` 在 [Issue #1](https://github.com/wawo-123/tela-rtx20xx-sm75/issues/1) 实测跑通（8GB 显存 + 48GB 内存） |
 | **RTX 2060 Super / RTX 2070 / 2070 Super / RTX 2080 / 2080 Super** | 8 GB | ✅ **支持** | 约 `25–30/50` 层常驻，流式拷贝大幅减少 |
 | **RTX 2080 Ti / RTX 2060 12GB** | 11–12 GB | ✅ **支持** | 约 `32–36/50` 层常驻，极低 PCIe 传输开销 |
 | **Tesla T4 / Quadro RTX 5000 / 6000 / 8000 / Titan RTX** | 16–24 GB | ✅ **支持** | **`50/50` 全层常驻显存**，零流式搬运，性能拉满 |
@@ -66,13 +67,18 @@
 
 > 测试平台：**80W 移动端 RTX 2060 6GB** + Intel i5-10400 + 双通道 32GB DDR4 + 普通 SATA SSD（540 MB/s）。桌面版 2060 (160W) 及 2070 / 2080 / 2080 Ti / T4 速度会明显更快。
 
-### 1. 文生图（`1024×1024`，6 步 PDD + Ostris 2D Image VAE）
+### 1. 文生图与超分（`v0.5.20` – `v0.5.26` 实测，Ostris 2D Image VAE）
 | 阶段 / 模式 | 总耗时 | 拆解说明 |
 | :--- | :---: | :--- |
 | 未优化冷启动（USB 2.0 外置盘 + `text=int8`） | 978 s (~16.3 min) | 加载 317 s + 编码 633 s + DiT/VAE 24 s |
-| **常驻服务 (`tela serve`)・全新提示词** | **41.0 s**（**23.8× 提速**） | 编码 28.4 s (SATA 538 MB/s) + DiT 9.9 s + VAE 0.4 s |
-| **常驻服务 (`tela serve`)・同词换种子抽卡** | **12.1 s**（**~80× 提速**） | 编码 0.0 s (命中磁盘缓存) + DiT 9.9 s + VAE 0.4 s |
-| 单次冷启动 CLI（含加载 11.8 GB 模型） | **~76 s** | 加载 35.6 s + 渲染 41.0 s |
+| **常驻服务・1K (`1024×1024`, 6 步, 缓存命中)** | **11.5 s**（**~85× 提速**） | 编码 0.0 s + DiT **8.9 s** + VAE 0.4 s |
+| **常驻服务・2K (`2048×1152`, 6 步, 缓存命中)** | **22.4 s** | 编码 0.0 s + DiT **19.4 s** + VAE 3.0 s |
+| **常驻服务・2K (`2048×1152`, 6 步, 新提示词)** | **52–57 s** | 编码 ~30 s (SATA SSD) + DiT 19.4 s + VAE 3.0 s |
+| CLI 高清晰静图（`1024×1536`, `--steps 12`） | **~1–2 min** | 12 步锐度显著优于默认 6 步蒸馏 |
+| CLI 原生 5.5MP（`1920×2880`, `--steps 12`） | **~4–5 min** | 6GB 流式下大图性价比极高 |
+| `tela` 原生超分（`seedvr2:x2`，`1920×2880 → 3840×5760`） | **~2.5–3 min** | `--vram-budget 3gb`，`v0.5.26` 同步优化 RelayVSR 内存流式 |
+
+> 💡 更多实战经验（清晰度与人脸像素规则、`refmod` 多图训练、`--steps 12`、SeedVR2 保脸超分、FL2VA 首帧锚定与音轨增益、Windows 脚本避坑）详见 **[6GB 实战与踩坑指南（docs/RTX20XX_FIELD_GUIDE_ZH.md）](docs/RTX20XX_FIELD_GUIDE_ZH.md)**。
 
 ### 2. 音画同步视频（`640×384`，24 fps，124 帧 = 5.2 秒，含 32 kHz 立体声音轨）
 | 模式 | DiT 6 步耗时 | VAE 解码 | 5.2s 渲染总计 | 显存常驻层 |
@@ -88,7 +94,7 @@
 
 无需安装 MSVC / CMake / Ninja，直接下载预编译包即可开跑：
 
-1. 前往 **[GitHub Releases](https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.4.27-rtx20xx-sm75)** 下载 `tela-v0.4.27-rtx20xx-sm75-win64-cuda12.8.zip` 并解压。
+1. 前往 **[GitHub Releases](https://github.com/wawo-123/tela-rtx20xx-sm75/releases/tag/v0.5.26-rtx20xx-sm75)** 下载 `tela-v0.5.26-rtx20xx-sm75-win64-cuda12.8.zip` 并解压。
 2. 确认本机环境已备齐：
    - 支持 CUDA 12.x 的 NVIDIA 驱动 + **CUDA 12.x Runtime/Toolkit**（`cudart64_12.dll`、`cublas64_12.dll`、`cublasLt64_12.dll` 在 `PATH` 中）；
    - **Visual C++ 2022 Redistributable (x64)**；
@@ -138,7 +144,7 @@
     --format int4 ^
     -o minimax-h3-fl2va-pika6step-int4.safetensors
   ```
-- 之后使用 `--lora none --spark on --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`，直接还回 1.9 GB 显存，视频 DiT 从 146 秒降到 **93 秒**！
+- 之后使用 `--lora none --spark off --sampler lcm --knots 1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0`，直接还回 1.9 GB 显存，视频 DiT 从 146 秒降到 **93 秒**！（注：Turing `sm_75` 共享内存上限为 64 KB，不支持 `--spark on`，保持 `--spark off` 即可；传 `--checkpoint` 时需显式指定 `--sampler lcm`。）
 
 ### 5. 【消除 PCIe 降速】跑视频前留足 ≥20 GB 空闲内存 & 清理桌面显存
 - 32 GB 内存机器跑视频前关掉浏览器/微信等占内存大户，保证空闲内存 ≥20 GB，可消除 `[tela:perf:warn] heap_host_pageable(x1: low_host_ram)` 警告，解锁全量锁页 DMA 传输；
@@ -195,7 +201,7 @@ cmake --install build_sm75 --prefix dist
 本项目所有底层框架、模型与量化生态均归功于以下上游开源社区与团队：
 
 - **移植与性能优化工具声明**：本仓库对 `tela` 的 Turing (`sm_75`) 架构移植、全黑图动态缩放修复、`text=int4` 零内存流式读取、磁盘 Prompt 缓存及全链路性能优化，均使用 **Antigravity 平台的 Neon** 完成。
-- **上游推理引擎（Core Upstream Engine）**：[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)（`v0.4.27`）—— 原始纯 C++20/CUDA MiniMax-H3 引擎与文档（完整原版说明见 [README_UPSTREAM.md](README_UPSTREAM.md)）
+- **上游推理引擎（Core Upstream Engine）**：[`sfumato-ai/tela`](https://github.com/sfumato-ai/tela)（已同步至 `v0.5.26`）—— 原始纯 C++20/CUDA MiniMax-H3 引擎与文档（完整原版说明见 [README_UPSTREAM.md](README_UPSTREAM.md)）
 - **基础大模型（Base Model）**：[`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3)
 - **INT4 量化模型权重**：[`sfumato-ai/MiniMax-H3-INT4`](https://huggingface.co/sfumato-ai/MiniMax-H3-INT4)
 - **INT8 底模、Ostris 2D Image VAE、Pika Flex 6 步加速 LoRA 与 Qwen3-VL 编码器**：[`Comfy-Org/MiniMax-H3`](https://huggingface.co/Comfy-Org/MiniMax-H3) · [`Comfy-Org/MiniMax-H3-Image`](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)

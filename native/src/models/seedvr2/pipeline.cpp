@@ -28,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -223,10 +224,17 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     const auto t_total0 = Clock::now();
     engine::RenderResult res{};
     std::size_t peak_vram = 0;
-    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes()); };
+    auto sample_peak = [&] { peak_vram = std::max(peak_vram, engine::current_vram_used_bytes(device_)); };
 
     const int out_h = (t_in > 1) ? (target_h & ~1) : target_h;
     const int out_w = (t_in > 1) ? (target_w & ~1) : target_w;
+    const std::size_t resized_bytes = os::checked_rgb_bytes(t_in, target_h, target_w);
+    const std::size_t out_bytes = os::checked_rgb_bytes(t_in, out_h, out_w);
+    constexpr std::size_t k_max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t dec_f32_bytes =
+        (resized_bytes > k_max_sz / sizeof(float)) ? k_max_sz : (resized_bytes * sizeof(float));
+    os::require_host_ram(vram::sat_add(vram::sat_add(resized_bytes, dec_f32_bytes), out_bytes),
+                         "seedvr2 materialized clip");
     engine::ProgressMeta pm{
         .gpu_name = gpu_name_.empty() ? nullptr : gpu_name_.c_str(),
         .quant = (target_format_ == linear::Format::int8) ? "INT8" : "BF16",
@@ -246,13 +254,13 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const Safetensors vae_st(vae_path_);
     const std::size_t enc_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1) << 30);
-    const auto t_enc0 = Clock::now();
     if (dit_.is_loaded() && (is_oneshot_ || vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < enc_need)) {
       if (is_oneshot_ || os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
         dit_.release_vram();
-      else
-        dit_.free_vram(stream);
+      else if (dit_.free_vram(stream))
+        perf::state().record_heap_park("vae_vram");
     }
+    const auto t_enc0 = Clock::now();
     vae_.load_encoder(vae_st, stream);
     bool enc_tiled = false;
     const std::vector<float> z_cond =
@@ -270,16 +278,19 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_ENCODE_DONE, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
     throw_if_cancelled(cancel_flag_);
-    const auto t_samp0 = Clock::now();
-    pm.stage_ms = 0.0;
-    emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
-
     if (!dit_.is_loaded()) {
+      const auto t_load0 = Clock::now();
       auto dit_st = std::make_shared<const Safetensors>(ckpt_path_);
       dit_.load(std::move(dit_st), arch_, target_format_, vram_budget_bytes_, spill_dir_, stream);
+      res.restore_ms += elapsed_ms(t_load0);
+      sample_peak();
     }
     pm.resident_blocks = dit_.resident_blocks();
     const int streamed_blocks = arch_.depth - dit_.resident_blocks();
+
+    const auto t_samp0 = Clock::now();
+    pm.stage_ms = 0.0;
+    emit_progress(fn, ctx, TELA_STAGE_SAMPLE_START, 0, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
     const std::size_t dit_avail = vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_);
     const int eff_batch = (opts_.batch_frames > 0) ? opts_.batch_frames
                                                    : pick_auto_batch_frames(t_lat, h_lat, w_lat, arch_.dim, dit_avail);
@@ -344,17 +355,22 @@ class SeedVr2Pipeline final : public engine::Pipeline {
           int steps;
           int w, h, f;
           const engine::ProgressMeta* pm;
-        } bcb{fn, ctx, k, steps, out_w, out_h, t_in, &pm};
+          cudaStream_t stream;
+        } bcb{fn, ctx, k, steps, out_w, out_h, t_in, &pm, stream};
         auto on_blk = [](void* raw, int blk, int tot) {
           auto* b = static_cast<BlockCb*>(raw);
-          emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f, *b->pm);
+          emit_progress(b->fn, b->ctx, TELA_STAGE_BLOCK, b->step, b->steps, blk, tot, b->w, b->h, b->f, *b->pm,
+                        b->stream);
         };
 
+        int same_len_chunks = 0;
+        for (const TemporalChunk& other : chunks) same_len_chunks += (other.len == ch.len) ? 1 : 0;
+        const int shape_calls = same_len_chunks * steps * (do_cfg ? 2 : 1);
         dit_.forward(x_dev, cond_dev, v_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, false, cuda_graph_,
-                     vram_budget_bytes_, stream, fn ? +on_blk : nullptr, &bcb);
+                     vram_budget_bytes_, stream, fn ? +on_blk : nullptr, &bcb, shape_calls);
         if (do_cfg) {
           dit_.forward(x_dev, cond_dev, v_neg_dev, ch.len, h_lat, w_lat, sigma * 1000.0f, true, cuda_graph_,
-                       vram_budget_bytes_, stream, nullptr, nullptr);
+                       vram_budget_bytes_, stream, nullptr, nullptr, shape_calls);
           model::steps::cfg_combine(v_dev, v_neg_dev, opts_.cfg, chunk_elems, stream);
         }
         model::steps::linear(x_dev, v_dev, nullptr, nullptr, nullptr, chunk_elems, {1.0f, dt, 0.f, 0.f, 0.f}, stream);
@@ -402,23 +418,25 @@ class SeedVr2Pipeline final : public engine::Pipeline {
       }
     }
     chunk_arena.release();
+    res.sample_ms = elapsed_ms(t_samp0);
+    pm.dit_ms = res.sample_ms;
+
     const std::size_t dec_need = vram::sat_add(vae_st.total_bytes(), std::size_t(1536) << 20);
     if (is_oneshot_) {
       dit_.release_vram();
     } else if (vram::usable_bytes_or_fallback(device_, 0, vram_budget_bytes_) < dec_need) {
       if (os::plan_host_tier(dit_.host_bytes(), 0, vram::probe_host_budget(device_)) == os::HostTier::disk)
         dit_.release_vram();
-      else
-        dit_.free_vram(stream);
+      else if (dit_.free_vram(stream))
+        perf::state().record_heap_park("vae_vram");
     }
-    res.sample_ms = elapsed_ms(t_samp0);
-    pm.dit_ms = res.sample_ms;
 
     throw_if_cancelled(cancel_flag_);
     const auto t_dec0 = Clock::now();
     pm.stage_ms = 0.0;
     emit_progress(fn, ctx, TELA_STAGE_DECODE_START, opts_.steps, opts_.steps, 0, arch_.depth, out_w, out_h, t_in, pm);
 
+    os::require_host_ram(vram::sat_add(dec_f32_bytes, out_bytes), "seedvr2 decoded f32 + output frames");
     vae_.load_decoder(vae_st, stream);
     bool dec_tiled = false;
     std::vector<float> dec_f32 =
@@ -429,7 +447,8 @@ class SeedVr2Pipeline final : public engine::Pipeline {
 
     const std::size_t target_frame_elems = std::size_t(target_h) * target_w * 3;
     const std::size_t out_frame_bytes = std::size_t(out_h) * out_w * 3;
-    res.frames.resize(std::size_t(t_in) * out_frame_bytes);
+    os::require_host_ram(out_bytes, "seedvr2 output frames");
+    res.frames.resize(out_bytes);
 
     const std::size_t cf_ws = color_fix::workspace_bytes(target_h, target_w, opts_.color_fix);
     Bump cf_m{};
@@ -491,7 +510,17 @@ class SeedVr2Pipeline final : public engine::Pipeline {
     emit_progress(fn, ctx, TELA_STAGE_DECODE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
     pm.stage_ms = total_ms;
     emit_progress(fn, ctx, TELA_STAGE_DONE, opts_.steps, opts_.steps, arch_.depth, arch_.depth, out_w, out_h, t_in, pm);
-    perf::state().emit(streamed_blocks, arch_.depth, res.encode_ms, res.sample_ms, res.decode_ms, total_ms);
+    perf::state().emit({
+        .streamed_blocks = streamed_blocks,
+        .total_blocks = arch_.depth,
+        .cc = cc_,
+        .enc_ms = res.encode_ms,
+        .dit_ms = res.sample_ms,
+        .vae_ms = res.decode_ms,
+        .total_ms = total_ms,
+        .load_ms = res.restore_ms,
+        .peak_vram_bytes = peak_vram,
+    });
     return res;
   }
 
